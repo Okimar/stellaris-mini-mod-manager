@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Stellaris Mod Helper (Auto-Click)",
+  "version": "2.0",
+  "description": "Авто-переход на ModsBase, фоновый клик Turnstile без перехвата мышки и авто-запуск скачивания для Stellaris Mini Mod Manager.",
+  "permissions": [
+    "tabs",
+    "debugger"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.smods.ru/*",
+        "*://*.skymods.io/*",
+        "*://*.modsbase.com/*",
+        "*://*.sharemods.com/*",
+        "*://*.modsfile.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_end"
+    }
+  ]
+}

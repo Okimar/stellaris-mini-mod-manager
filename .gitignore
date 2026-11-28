@@ -1,0 +1,6 @@
+﻿__pycache__/
+*.py[cod]
+*.bak*
+config.json
+smm_debug.log
+patch_*.py
