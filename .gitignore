@@ -1,6 +1,15 @@
-﻿__pycache__/
+__pycache__/
 *.py[cod]
 *.bak*
+.pytest_cache/
 config.json
 smm_debug.log
+logs/
 patch_*.py
+vivaldi_helper/bridge_config.json
+vivaldi_helper/*.bak_*
+_smm_worker_ext/
+_smm_worker_extra_exts/
+_smm_worker_profile/
+_smm_downloads/
+_smm_dl/

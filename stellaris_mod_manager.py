@@ -1589,7 +1589,7 @@ class StellarisModManagerApp:
         self.var_max_popups = tk.IntVar(value=int(self.config.get("max_popups", 3)))
         self.var_dock_captchas = tk.BooleanVar(value=self.config.get("dock_captchas", True))
         self.var_auto_switch_captchas = tk.BooleanVar(value=self.config.get("auto_switch_captchas", True))
-        self.var_auto_click = tk.BooleanVar(value=self.config.get("auto_click_captcha", False))
+        self.var_auto_click = tk.BooleanVar(value=False)  # Disabled in public build (manual CAPTCHA only)
         self.var_captcha_board_info = tk.StringVar(value="Встроено капч: 0")
 
         self.var_status = tk.StringVar(value="Готов к работе")
@@ -1597,6 +1597,12 @@ class StellarisModManagerApp:
         self.var_dl_busy = tk.StringVar(value="")
 
         self._build_ui()
+        # [SMM-THEME-HOOK]
+        try:
+            import smm_hybrid_v2 as _smm_ui
+            _smm_ui.apply_theme(self)
+        except Exception:
+            pass
         self._setup_clipboard_fixes()
         self.refresh_mods(sync_files=True)
         self._schedule_watch()
@@ -1659,7 +1665,7 @@ class StellarisModManagerApp:
         self.config["skymods_source"] = self.var_skymods_source.get()
         self.config["dock_captchas"] = self.var_dock_captchas.get()
         self.config["auto_switch_captchas"] = self.var_auto_switch_captchas.get()
-        self.config["auto_click_captcha"] = self.var_auto_click.get()
+        self.config["auto_click_captcha"] = False
         try:
             self.config["max_popups"] = max(1, min(20, int(self.var_max_popups.get())))
         except Exception:
@@ -1923,12 +1929,6 @@ class StellarisModManagerApp:
             top,
             text="Автопереход",
             variable=self.var_auto_switch_captchas,
-            command=self.save_config,
-        ).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(
-            top,
-            text="Резерв: мышка",
-            variable=self.var_auto_click,
             command=self.save_config,
         ).pack(side="left", padx=(0, 10))
         ttk.Button(top, text="📄 Лог", width=7, command=self._open_log_file).pack(
@@ -2536,7 +2536,7 @@ class StellarisModManagerApp:
         stealth = self.var_stealth_mode.get()
         dock = self.var_dock_captchas.get()
         launch_hidden = stealth or dock
-        auto_click = self.var_auto_click.get()
+        auto_click = False
 
         # Ограничиваем число фоновых вкладок, чтобы Vivaldi не тормозил на сборках 100+ модов
         active_loading_or_captcha = sum(
@@ -2579,7 +2579,7 @@ class StellarisModManagerApp:
                 if self._app_closing:
                     break
                 url, src_label = resolve_skymods_url(item["id"], item["name"], source_pref)
-                click_param = "&smm_click=1" if auto_click else "&smm_click=0"
+                click_param = "&smm_click=0"
                 if "#smm_id=" not in url:
                     url = url + "#smm_id=" + item["id"] + click_param
                 elif "smm_click=" not in url:
@@ -2608,7 +2608,7 @@ class StellarisModManagerApp:
         stealth = self.var_stealth_mode.get()
         dock = self.var_dock_captchas.get()
         launch_hidden = stealth or dock
-        auto_click = self.var_auto_click.get()
+        auto_click = False
         max_slots = max(1, min(20, int(self.var_max_popups.get() or 3)))
         slot = self._alloc_visual_slot(max_slots)
         item["slot"] = slot
@@ -2629,7 +2629,7 @@ class StellarisModManagerApp:
             if not url:
                 url, src_label = resolve_skymods_url(item["id"], item["name"], source_pref)
             url = re.sub(r"&smm_click=[01]", "", url)
-            click_param = "&smm_click=1" if auto_click else "&smm_click=0"
+            click_param = "&smm_click=0"
             if "#smm_id=" not in url:
                 url = url + "#smm_id=" + item["id"] + click_param
             else:
@@ -2718,15 +2718,32 @@ class StellarisModManagerApp:
         expected_ids, expected_keywords = self._expected_queue_hints()
         ready_archives: list[Path] = []
 
+        hybrid_bridge = getattr(self, "_smm_hybrid_bridge", None)
+        hybrid_active_ids: set[str] = set()
+        if hybrid_bridge is not None and getattr(hybrid_bridge, "download_mode", "") == "gopeed":
+            try:
+                hybrid_active_ids = {
+                    str(j["mod_id"])
+                    for j in hybrid_bridge.snapshot()
+                    if j.get("state") in ("resolving", "captcha", "downloading", "installing")
+                }
+            except Exception:
+                hybrid_active_ids = set()
+        installing_paths: set[str] = getattr(self, "_smm_installing_paths", set())
+
         for f in sorted(folder.iterdir()):
             if not f.is_file() or f.suffix.lower() not in SUPPORTED_ARCHIVES:
                 continue
             try:
+                if str(f.resolve()) in installing_paths:
+                    continue
                 st = f.stat()
             except OSError:
                 continue
 
             fname_ids = set(re.findall(r"\d{7,12}", f.name))
+            if fname_ids & hybrid_active_ids:
+                continue
             in_active_queue = bool(fname_ids & expected_ids)
             fresh_ts = max(st.st_mtime, st.st_ctime)
             if fresh_ts < self.downloads_watch_since and not in_active_queue:
@@ -3512,23 +3529,7 @@ class StellarisModManagerApp:
                         changed = True
                     continue
 
-                if "[SMM:CDP:" in title:
-                    mc = re.search(r"\[SMM:CDP:([^\]]+)\]", title)
-                    info_c = mc.group(1) if mc else ""
-                    new_st = f"🤖 Тихий клик ({info_c})" if info_c else "🤖 Тихий клик..."
-                    if item.get("status") != new_st:
-                        item["status"] = new_st
-                        changed = True
-                    continue
 
-                if "[SMM:CDPERR:" in title:
-                    me = re.search(r"\[SMM:CDPERR:([^\]]+)\]", title)
-                    info_e = me.group(1) if me else ""
-                    new_st = "⚠ Обнови расш. (↻)" if "debugger" in info_e.lower() else f"⚠ Ошибка клика ({info_e[:18]})"
-                    if item.get("status") != new_st:
-                        item["status"] = new_st
-                        changed = True
-                    continue
 
                 if "[SMM:RETRY:" in title:
                     mr = re.search(r"\[SMM:RETRY:([^\]]+)\]", title)
@@ -3541,7 +3542,7 @@ class StellarisModManagerApp:
                     continue
 
                 if "[SMM:CLICK:" in title:
-                    if not self.var_auto_click.get():
+                    if True:  # Manual CAPTCHA verification only
                         if item.get("status") != "⏳ Ждёт проверку / ручной клик":
                             item["status"] = "⏳ Ждёт проверку / ручной клик"
                             changed = True

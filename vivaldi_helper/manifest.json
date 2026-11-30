@@ -1,11 +1,21 @@
 {
   "manifest_version": 3,
-  "name": "Stellaris Mod Helper (Auto-Click)",
-  "version": "2.0",
-  "description": "Авто-переход на ModsBase, фоновый клик Turnstile без перехвата мышки и авто-запуск скачивания для Stellaris Mini Mod Manager.",
+  "name": "Stellaris Mod Helper (Hybrid Bridge v3)",
+  "version": "3.1",
+  "description": "Фоновые вкладки + ручное подтверждение капчи + прямая передача S3-ссылок в Stellaris Mini Mod Manager.",
   "permissions": [
     "tabs",
-    "debugger"
+    "alarms",
+    "downloads",
+    "cookies"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:17845/*",
+    "*://*.smods.ru/*",
+    "*://*.skymods.io/*",
+    "*://*.modsbase.com/*",
+    "*://*.sharemods.com/*",
+    "*://*.modsfile.com/*"
   ],
   "background": {
     "service_worker": "background.js"

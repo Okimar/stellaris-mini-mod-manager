@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Автоматические тесты для Hybrid Bridge v2 (smm_hybrid_v2.py) и расширения vivaldi_helper v3.0.
+
+Запуск:
+    py -3 -m pytest test_smm_suite.py test_hybrid_v2.py -v --timeout=20
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import smm_core_v2 as core
+import smm_hybrid_v2 as hybrid
+
+
+def _http_json(url: str, method: str = "GET", body: dict | None = None, token: str | None = None, timeout: float = 6.0) -> tuple[int, dict]:
+    headers = {"Content-Type": "application/json"}
+    if token is not None:
+        headers["X-SMM-Token"] = token
+    raw = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=raw, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8"))
+        finally:
+            e.close()
+
+
+class _HeaderEchoFileServer:
+    """Локальный сервер, проверяющий переданные Cookie/Referer и отдающий ZIP."""
+
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+        self.last_headers: dict[str, str] = {}
+        self._httpd: ThreadingHTTPServer | None = None
+        self.base_url = ""
+
+    def __enter__(self) -> "_HeaderEchoFileServer":
+        srv = self
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_HEAD(self) -> None:
+                srv.last_headers = {k.lower(): v for k, v in self.headers.items()}
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(srv.payload)))
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                srv.last_headers = {k.lower(): v for k, v in self.headers.items()}
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(srv.payload)))
+                self.end_headers()
+                self.wfile.write(srv.payload)
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self.base_url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
+        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._httpd:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+
+
+class TestHybridBridgeV2(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.logger = core.SMMLogger(self.root / "logs", session_id="hybrid_test")
+
+    def tearDown(self) -> None:
+        self.logger.close()
+        self._tmp.cleanup()
+
+    def test_01_long_poll_wakes_immediately_on_enqueue(self) -> None:
+        bridge = hybrid.HybridBridgeServer(self.root / "dl", logger=self.logger, port=0, max_tabs=4)
+        port = bridge.start()
+        try:
+            self.assertFalse(bridge.is_extension_connected())
+            result: dict = {}
+
+            def _waiter() -> None:
+                t0 = time.monotonic()
+                code, body = _http_json(
+                    f"http://127.0.0.1:{port}/api/wait_job?worker=vivaldi_v3&active_tabs=0&timeout=10",
+                    token=bridge.token,
+                    timeout=12.0,
+                )
+                result["elapsed"] = time.monotonic() - t0
+                result["code"] = code
+                result["body"] = body
+
+            th = threading.Thread(target=_waiter, daemon=True)
+            th.start()
+            time.sleep(0.15)
+            self.assertTrue(bridge.is_extension_connected())
+            bridge.enqueue("9001001", "Instant Mod", "https://stellaris.smods.ru/?s=9001001")
+            th.join(timeout=3.0)
+
+            self.assertEqual(result.get("code"), 200)
+            self.assertIsNotNone(result["body"]["job"])
+            self.assertEqual(result["body"]["job"]["mod_id"], "9001001")
+            self.assertLess(result["elapsed"], 1.5)
+        finally:
+            bridge.stop()
+
+    def test_02_max_tabs_limit_respected(self) -> None:
+        bridge = hybrid.HybridBridgeServer(self.root / "dl", logger=self.logger, port=0, max_tabs=2)
+        port = bridge.start()
+        try:
+            bridge.enqueue("9002001", "Mod A", "https://example.test/a")
+            code_full, body_full = _http_json(
+                f"http://127.0.0.1:{port}/api/next_job?worker=vivaldi_v3&active_tabs=2",
+                token=bridge.token,
+            )
+            self.assertEqual(code_full, 200)
+            self.assertIsNone(body_full["job"])
+            self.assertEqual(body_full["max_tabs"], 2)
+
+            code_ok, body_ok = _http_json(
+                f"http://127.0.0.1:{port}/api/next_job?worker=vivaldi_v3&active_tabs=1",
+                token=bridge.token,
+            )
+            self.assertEqual(code_ok, 200)
+            self.assertEqual(body_ok["job"]["mod_id"], "9002001")
+        finally:
+            bridge.stop()
+
+    def test_03_unified_debug_log_and_tab_closed_endpoints(self) -> None:
+        bridge = hybrid.HybridBridgeServer(self.root / "dl", logger=self.logger, port=0)
+        port = bridge.start()
+        try:
+            bridge.enqueue("9003001", "Close Tab Mod", "https://example.test/c")
+            bridge.claim_next_job("vivaldi_v3")
+
+            c_log, _ = _http_json(
+                f"http://127.0.0.1:{port}/api/debug_log",
+                method="POST",
+                body={"action": "cdp_click_result", "mod_id": "9003001", "extra": {"ok": True, "x": 120, "y": 80}},
+                token=bridge.token,
+            )
+            self.assertEqual(c_log, 200)
+
+            c_cls, _ = _http_json(
+                f"http://127.0.0.1:{port}/api/tab_closed",
+                method="POST",
+                body={"mod_id": "9003001"},
+                token=bridge.token,
+            )
+            self.assertEqual(c_cls, 200)
+            self.assertEqual(bridge.get_job("9003001").state, "skipped")
+
+            events = [json.loads(ln) for ln in self.logger.jsonl_path.read_text(encoding="utf-8").splitlines()]
+            vivaldi_ev = [e for e in events if e.get("component") == "vivaldi" and e.get("action") == "cdp_click_result"]
+            self.assertEqual(len(vivaldi_ev), 1)
+            self.assertTrue(vivaldi_ev[0]["data"]["ok"])
+        finally:
+            bridge.stop()
+
+    def test_04_cancelled_ids_synced_to_extension(self) -> None:
+        bridge = hybrid.HybridBridgeServer(self.root / "dl", logger=self.logger, port=0)
+        port = bridge.start()
+        try:
+            bridge.enqueue("9004001", "Cancel Sync Mod", "https://example.test/x")
+            bridge.claim_next_job("vivaldi_v3")
+            bridge.cancel_job("9004001")
+
+            code, body = _http_json(
+                f"http://127.0.0.1:{port}/api/next_job?worker=vivaldi_v3&active_tabs=1",
+                token=bridge.token,
+            )
+            self.assertEqual(code, 200)
+            self.assertIn("9004001", body["cancelled_ids"])
+        finally:
+            bridge.stop()
+
+    def test_05_vivaldi_extension_installer_creates_valid_v3_files_and_persists_token(self) -> None:
+        cfg1 = hybrid.install_vivaldi_extension_v3(self.root, port=17845)
+        cfg2 = hybrid.install_vivaldi_extension_v3(self.root, port=17845)
+        self.assertEqual(cfg1["token"], cfg2["token"])
+        self.assertEqual(cfg1["port"], 17845)
+
+        hdir = self.root / "vivaldi_helper"
+        manifest = json.loads((hdir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["manifest_version"], 3)
+        self.assertEqual(manifest["version"], "3.1")
+        for perm in ("tabs", "alarms", "downloads", "cookies"):
+            self.assertIn(perm, manifest["permissions"])
+        self.assertNotIn("debugger", manifest["permissions"])
+        self.assertIn("http://127.0.0.1:17845/*", manifest["host_permissions"])
+
+        bg = (hdir / "background.js").read_text(encoding="utf-8")
+        ct = (hdir / "content.js").read_text(encoding="utf-8")
+        self.assertNotIn("performCdpClick", bg)
+        self.assertIn("/api/heartbeat", bg)
+        self.assertIn("active: false", bg)
+        self.assertIn("/api/wait_job", bg)
+        self.assertIn("smm_heartbeat", ct)
+        self.assertIn("smm_who_am_i", ct)
+        self.assertIn("smm_found_download_url", ct)
+
+    def test_06_hook_replaces_old_theme_hook_and_unhooks_cleanly(self) -> None:
+        mgr_sample = (
+            "class App:\n"
+            "    def __init__(self):\n"
+            "        self._build_ui()\n"
+            "        # [SMM-THEME-HOOK]\n"
+            "        try:\n"
+            "            import smm_theme_v7 as _smm_ui\n"
+            "            _smm_ui.apply_theme(self)\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        self.after_init()\n"
+        )
+        mgr_path = self.root / "stellaris_mod_manager.py"
+        mgr_path.write_text(mgr_sample, encoding="utf-8")
+
+        self.assertEqual(hybrid.install_hook(self.root), 0)
+        hooked = mgr_path.read_text(encoding="utf-8")
+        self.assertEqual(hooked.count("# [SMM-THEME-HOOK]"), 1)
+        self.assertIn("import smm_hybrid_v2 as _smm_ui", hooked)
+        self.assertNotIn("smm_theme_v7", hooked)
+        compile(hooked, str(mgr_path), "exec")
+
+        # Идемпотентность
+        self.assertEqual(hybrid.install_hook(self.root), 0)
+        # Откат
+        self.assertEqual(hybrid.remove_hook(self.root), 0)
+        unhooked = mgr_path.read_text(encoding="utf-8")
+        self.assertNotIn("# [SMM-THEME-HOOK]", unhooked)
+        compile(unhooked, str(mgr_path), "exec")
+
+    def test_07_e2e_handoff_with_cookies_and_referer_headers(self) -> None:
+        arc_src = self.root / "sample.zip"
+        with zipfile.ZipFile(arc_src, "w") as zf:
+            zf.writestr("descriptor.mod", 'name="Hybrid Test Mod"\nremote_file_id="9007777"\n')
+        payload = arc_src.read_bytes()
+
+        user_dir = self.root / "stellaris_user"
+        done_list: list[dict] = []
+
+        def on_ready(job: core.BridgeJob, p: Path) -> dict[str, str]:
+            info = core.install_mod_archive_safe(p, user_dir, known_remote_id=job.mod_id)
+            done_list.append(info)
+            return info
+
+        with _HeaderEchoFileServer(payload) as srv:
+            bridge = hybrid.HybridBridgeServer(
+                self.root / "cache_dl",
+                logger=self.logger,
+                on_archive_ready=on_ready,
+                port=0,
+            )
+            port = bridge.start()
+            try:
+                bridge.enqueue("9007777", "Hybrid Test Mod", "https://stellaris.smods.ru/?s=9007777")
+                c1, d1 = _http_json(f"http://127.0.0.1:{port}/api/next_job?worker=vivaldi_v3", token=bridge.token)
+                self.assertEqual(c1, 200)
+                self.assertEqual(d1["job"]["mod_id"], "9007777")
+
+                c2, _ = _http_json(
+                    f"http://127.0.0.1:{port}/api/download_url",
+                    method="POST",
+                    body={
+                        "mod_id": "9007777",
+                        "url": f"{srv.base_url}/9007777.zip",
+                        "headers": {
+                            "Referer": "https://modsbase.com/test/",
+                            "Cookie": "cf_clearance=test_cookie_123",
+                        },
+                    },
+                    token=bridge.token,
+                )
+                self.assertEqual(c2, 200)
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if bridge.get_job("9007777").state in ("done", "error"):
+                        break
+                    time.sleep(0.05)
+
+                self.assertEqual(bridge.get_job("9007777").state, "done")
+                self.assertEqual(srv.last_headers.get("referer"), "https://modsbase.com/test/")
+                self.assertEqual(srv.last_headers.get("cookie"), "cf_clearance=test_cookie_123")
+                self.assertEqual(len(done_list), 1)
+                self.assertTrue((user_dir / "mod" / "Hybrid_Test_Mod.mod").is_file())
+            finally:
+                bridge.stop()
+
+    def test_08_gopeed_event_does_not_revert_skipped_or_progress(self) -> None:
+        bridge = hybrid.HybridBridgeServer(self.root / "cache_dl", logger=self.logger, port=0)
+        port = bridge.start()
+        try:
+            bridge.enqueue("2838756648", "FGO", "https://stellaris.smods.ru/?s=2838756648")
+            bridge.claim_next_job("w")
+            bridge.mark_gopeed_started("2838756648", "https://mbuz.modsbase.com/cgi-bin/dl.cgi/x/2838756648.zip")
+            bridge.update_external_download_progress("2838756648", "✕ Удалён на ModsBase", state="skipped")
+
+            # Запоздалый gopeed_intercepted НЕ должен возвращать skipped в downloading
+            self.assertFalse(bridge.handle_gopeed_event("2838756648", "gopeed_intercepted", "USER_CANCELED"))
+            self.assertEqual(bridge.get_job("2838756648").state, "skipped")
+            self.assertEqual(bridge.get_job("2838756648").status_text, "✕ Удалён на ModsBase")
+
+            # И у активной закачки с реальным прогрессом (МБ) НЕ должен откатывать текст назад
+            bridge.enqueue("1747099270", "WGR", "https://stellaris.smods.ru/?s=1747099270")
+            bridge.claim_next_job("w")
+            bridge.mark_gopeed_started("1747099270", "https://mbuploads3.s3/1747099270.zip")
+            bridge.update_external_download_progress("1747099270", "⬇ Качает Gopeed (1105.1 МБ)...")
+            self.assertTrue(bridge.handle_gopeed_event("1747099270", "gopeed_intercepted", "USER_CANCELED"))
+            self.assertEqual(bridge.get_job("1747099270").status_text, "⬇ Качает Gopeed (1105.1 МБ)...")
+        finally:
+            bridge.stop()
+
+    def test_09_reclaim_stale_even_when_tabs_full_and_max_reclaims(self) -> None:
+        bridge = hybrid.HybridBridgeServer(
+            self.root / "cache_dl",
+            logger=self.logger,
+            port=0,
+            max_tabs=1,
+            stale_job_timeout_sec=0.12,
+        )
+        bridge.max_reclaims = 2
+        port = bridge.start()
+        try:
+            bridge.enqueue("2572843550", "Hung Tab", "https://stellaris.smods.ru/?s=2572843550")
+            c1, d1 = _http_json(f"http://127.0.0.1:{port}/api/wait_job?worker=w&active_tabs=0&timeout=0.5", token=bridge.token)
+            self.assertEqual(c1, 200)
+            self.assertEqual(d1["job"]["mod_id"], "2572843550")
+
+            # Даже при active_tabs == max_tabs (1 == 1) stale-проверка должна сработать и вернуть reclaimed_ids
+            time.sleep(0.18)
+            c2, d2 = _http_json(f"http://127.0.0.1:{port}/api/wait_job?worker=w&active_tabs=1&timeout=0.3", token=bridge.token)
+            self.assertEqual(c2, 200)
+            self.assertIsNone(d2["job"])
+            self.assertEqual(d2["reclaimed_ids"], ["2572843550"])
+            self.assertEqual(bridge.get_job("2572843550").state, "queued")
+
+            # После превышения max_reclaims задача уходит в error вместо вечного цикла
+            j = bridge.get_job("2572843550")
+            j.state = "resolving"
+            j.last_heartbeat = time.monotonic() - 1.0
+            bridge.reclaim_stale_jobs()
+            j.state = "resolving"
+            j.last_heartbeat = time.monotonic() - 1.0
+            bridge.reclaim_stale_jobs()
+            self.assertEqual(j.state, "error")
+            self.assertIn("Тайм-аут", j.status_text)
+        finally:
+            bridge.stop()
+
+    def test_10_worker_ready_gate_blocks_jobs_until_desktop_verified(self) -> None:
+        bridge = hybrid.HybridBridgeServer(self.root / "cache_dl", logger=self.logger, port=0)
+        port = bridge.start()
+        try:
+            bridge.set_worker_ready(False)
+            bridge.enqueue("1199002146", "Test Gate", "https://stellaris.smods.ru/?s=1199002146")
+
+            # Пока рабочий стол #2 не подтверждён, задачи НЕ выдаются воркеру
+            c1, d1 = _http_json(
+                f"http://127.0.0.1:{port}/api/wait_job?worker=desktop2_v38&active_tabs=0&timeout=0.25",
+                token=bridge.token,
+            )
+            self.assertEqual(c1, 200)
+            self.assertIsNone(d1["job"])
+            self.assertEqual(bridge.get_job("1199002146").state, "queued")
+
+            # После подтверждения рабочего стола #2 задача выдаётся мгновенно
+            bridge.set_worker_ready(True)
+            c2, d2 = _http_json(
+                f"http://127.0.0.1:{port}/api/wait_job?worker=desktop2_v38&active_tabs=0&timeout=0.5",
+                token=bridge.token,
+            )
+            self.assertEqual(c2, 200)
+            self.assertIsNotNone(d2["job"])
+            self.assertEqual(d2["job"]["mod_id"], "1199002146")
+        finally:
+            bridge.stop()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
