@@ -1772,8 +1772,15 @@ class StellarisModManagerApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Stellaris Mini Mod Manager")
-        self.root.geometry("1140x740")
-        self.root.minsize(920, 600)
+        try:
+            sw = max(960, int(self.root.winfo_screenwidth()))
+            sh = max(640, int(self.root.winfo_screenheight()))
+        except Exception:
+            sw, sh = 1280, 800
+        init_w = min(1140, max(920, sw - 60))
+        init_h = min(740, max(580, sh - 90))
+        self.root.geometry(f"{init_w}x{init_h}")
+        self.root.minsize(900, 560)
 
         self.config = self.load_config()
         self.mods: list[dict] = []
@@ -1942,8 +1949,30 @@ class StellarisModManagerApp:
     # --- UI Construction ---
 
     def _build_ui(self) -> None:
+        bottom = ttk.Frame(self.root)
+        bottom.pack(side="bottom", fill="x", padx=8, pady=(2, 8))
+
+        ttk.Label(bottom, textvariable=self.var_status).pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            bottom,
+            text="Применить (dlc_load.json)",
+            command=lambda: self.persist_mod_state(write_dlc=True, silent=False),
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(bottom, text="▶ Запустить Stellaris", command=self.launch_game).pack(
+            side="right", padx=6
+        )
+
+        prog_frame = ttk.Frame(self.root)
+        prog_frame.pack(side="bottom", fill="x", padx=8, pady=(2, 2))
+        self.progress = ttk.Progressbar(prog_frame, mode="determinate")
+        self.progress.pack(side="left", fill="x", expand=True)
+        self.btn_cancel = ttk.Button(
+            prog_frame, text="Отмена", width=9, command=self._cancel_batch, state="disabled"
+        )
+        self.btn_cancel.pack(side="right", padx=(6, 0))
+
         self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=6, pady=(6, 2))
+        self.notebook.pack(side="top", fill="both", expand=True, padx=6, pady=(6, 2))
 
         self.tab_mods = ttk.Frame(self.notebook)
         self.tab_download = ttk.Frame(self.notebook)
@@ -1956,28 +1985,6 @@ class StellarisModManagerApp:
         self._build_mods_tab()
         self._build_download_tab()
         self._build_captchas_tab()
-
-        prog_frame = ttk.Frame(self.root)
-        prog_frame.pack(fill="x", padx=8, pady=(2, 2))
-        self.progress = ttk.Progressbar(prog_frame, mode="determinate")
-        self.progress.pack(side="left", fill="x", expand=True)
-        self.btn_cancel = ttk.Button(
-            prog_frame, text="Отмена", width=9, command=self._cancel_batch, state="disabled"
-        )
-        self.btn_cancel.pack(side="right", padx=(6, 0))
-
-        bottom = ttk.Frame(self.root)
-        bottom.pack(fill="x", padx=8, pady=(2, 8))
-
-        ttk.Label(bottom, textvariable=self.var_status).pack(side="left", fill="x", expand=True)
-        ttk.Button(
-            bottom,
-            text="Применить (dlc_load.json)",
-            command=lambda: self.persist_mod_state(write_dlc=True, silent=False),
-        ).pack(side="right", padx=(6, 0))
-        ttk.Button(bottom, text="▶ Запустить Stellaris", command=self.launch_game).pack(
-            side="right", padx=6
-        )
 
     def _build_mods_tab(self) -> None:
         pad = {"padx": 6, "pady": 3}
@@ -2050,13 +2057,19 @@ class StellarisModManagerApp:
         ttk.Button(bar, text="▼", width=3, command=lambda: self.move_selected(1)).pack(side="left", padx=2)
         ttk.Button(bar, text="Удалить", command=self.delete_selected).pack(side="left", padx=(6, 2))
 
+        sel_info = ttk.Frame(self.tab_mods)
+        sel_info.pack(side="bottom", fill="x", padx=8, pady=(0, 4))
+        ttk.Label(sel_info, textvariable=self.var_selected_path, foreground="#374151").pack(
+            side="left", fill="x", expand=True
+        )
+
         table_frame = ttk.Frame(self.tab_mods)
-        table_frame.pack(fill="both", expand=True, padx=6, pady=4)
+        table_frame.pack(side="top", fill="both", expand=True, padx=6, pady=4)
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(0, weight=1)
 
         cols = ("order", "enabled", "name", "version", "supported", "mod_file", "path")
-        self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="extended", height=10)
         self.tree.heading("order", text="#")
         self.tree.heading("enabled", text="Вкл")
         self.tree.heading("name", text="Название мода")
@@ -2089,12 +2102,6 @@ class StellarisModManagerApp:
         self.tree.bind("<ButtonPress-1>", self._on_drag_start)
         self.tree.bind("<B1-Motion>", self._on_drag_motion)
         self.tree.bind("<ButtonRelease-1>", self._on_drag_end)
-
-        sel_info = ttk.Frame(self.tab_mods)
-        sel_info.pack(fill="x", padx=8, pady=(0, 4))
-        ttk.Label(sel_info, textvariable=self.var_selected_path, foreground="#374151").pack(
-            side="left", fill="x", expand=True
-        )
 
 
     def _setup_clipboard_fixes(self) -> None:
@@ -2628,14 +2635,21 @@ class StellarisModManagerApp:
             command=self.clear_download_queue,
         ).pack(side="right")
 
+        hint = ttk.Label(
+            self.tab_download,
+            text="Совет: двойной клик по строке откроет окошко капчи повторно. В Gopeed удобно включить «Прямая загрузка» / пропуск диалога подтверждения — тогда мод ставится в 2 клика.",
+            foreground="#4b5563",
+        )
+        hint.pack(side="bottom", fill="x", padx=8, pady=(0, 4))
+
         ttk.Label(self.tab_download, textvariable=self.var_dl_busy, foreground="#1d4ed8").pack(fill="x", padx=10, pady=(0, 2))
         q_frame = ttk.Frame(self.tab_download)
-        q_frame.pack(fill="both", expand=True, padx=6, pady=4)
+        q_frame.pack(side="top", fill="both", expand=True, padx=6, pady=4)
         q_frame.columnconfigure(0, weight=1)
         q_frame.rowconfigure(0, weight=1)
 
         q_cols = ("id", "name", "status", "source")
-        self.dl_tree = ttk.Treeview(q_frame, columns=q_cols, show="headings", selectmode="extended")
+        self.dl_tree = ttk.Treeview(q_frame, columns=q_cols, show="headings", selectmode="extended", height=8)
         self.dl_tree.heading("id", text="Workshop ID")
         self.dl_tree.heading("name", text="Название мода")
         self.dl_tree.heading("status", text="Статус")
@@ -2657,13 +2671,6 @@ class StellarisModManagerApp:
         q_vsb.grid(row=0, column=1, sticky="ns")
 
         self.dl_tree.bind("<Double-1>", lambda _e: self._reopen_selected_queue_item())
-
-        hint = ttk.Label(
-            self.tab_download,
-            text="Совет: двойной клик по строке откроет окошко капчи повторно. В Gopeed удобно включить «Прямая загрузка» / пропуск диалога подтверждения — тогда мод ставится в 2 клика.",
-            foreground="#4b5563",
-        )
-        hint.pack(fill="x", padx=8, pady=(0, 4))
 
     # --- Download Queue & Captcha Windows Logic ---
 
