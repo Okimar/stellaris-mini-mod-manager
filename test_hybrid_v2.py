@@ -394,6 +394,50 @@ class TestHybridBridgeV2(unittest.TestCase):
         finally:
             bridge.stop()
 
+    def test_11_zip_with_zero_holes_fails_integrity_check(self) -> None:
+        import zipfile
+        zp = self.root / "partial_gopeed.zip"
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr("descriptor.mod", 'name="ZeroHole"\n')
+            zf.writestr("common/test.txt", "abc" * 2000)
+
+        self.assertTrue(core.test_archive_integrity(zp))
+
+        # Зануляем локальный заголовок первой записи (имитация многопоточной недокачки Gopeed при целом EOCD в хвосте)
+        raw = bytearray(zp.read_bytes())
+        raw[0:4] = b"\x00\x00\x00\x00"
+        zp.write_bytes(bytes(raw))
+        self.assertTrue(zipfile.is_zipfile(zp))
+        self.assertFalse(core.test_archive_integrity(zp))
+
+    def test_12_chinese_mod_install_does_not_mark_english_queue_done(self) -> None:
+        import stellaris_mod_manager as smm
+        dummy = type("DummyApp", (), {})()
+        dummy.dl_queue = [
+            {"id": "2068768158", "name": "少女前线群星故事集", "state": "downloading", "status": "...", "hwnd": None},
+            {"id": "1199002146", "name": "! Reworked Advanced Ascension", "state": "queued", "status": "В очереди", "hwnd": None},
+            {"id": "1623423360", "name": "UI Overhaul Dynamic", "state": "downloading", "status": "...", "hwnd": None},
+            {"id": "3002188516", "name": "UI Overhaul Dynamic + Gigastructural Engineering", "state": "queued", "status": "В очереди", "hwnd": None},
+        ]
+        dummy.var_auto_close_popup = type("V", (), {"get": lambda self: False})()
+        dummy.var_auto_next_popup = type("V", (), {"get": lambda self: False})()
+        dummy._active_dl_run = False
+        dummy._undock_captcha_card = lambda _id: None
+        dummy._redraw_dl_tree = lambda: None
+        dummy._fill_captcha_slots = lambda: None
+
+        smm.StellarisModManagerApp._mark_queue_installed(
+            dummy,
+            [
+                {"remote_file_id": "2068768158", "archive_name": "2068768158.zip", "name": "少女前线群星故事集【正史线：危机联合】"},
+                {"remote_file_id": "1623423360", "archive_name": "1623423360_UI_Overhaul_Dynamic.zip", "name": "UI Overhaul Dynamic"},
+            ],
+        )
+        self.assertEqual(dummy.dl_queue[0]["state"], "done")
+        self.assertEqual(dummy.dl_queue[1]["state"], "queued")
+        self.assertEqual(dummy.dl_queue[2]["state"], "done")
+        self.assertEqual(dummy.dl_queue[3]["state"], "queued")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

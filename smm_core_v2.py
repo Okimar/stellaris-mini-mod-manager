@@ -330,14 +330,22 @@ def find_external_extractor() -> tuple[str, str] | None:
 
 
 def test_archive_integrity(archive_path: Path) -> bool:
-    """Проверяет целостность .zip / .7z / .rar (чтобы не принимать предвыделенный файл за готовый)."""
+    """Проверяет целостность .zip / .7z / .rar (включая нулевые дыры в чанках Gopeed)."""
     ext = archive_path.suffix.lower()
     if ext == ".zip":
         try:
             if not zipfile.is_zipfile(archive_path):
                 return False
             with zipfile.ZipFile(archive_path, "r") as zf:
-                return bool(zf.namelist())
+                infos = zf.infolist()
+                if not infos:
+                    return False
+                with archive_path.open("rb") as raw:
+                    for info in infos:
+                        raw.seek(info.header_offset)
+                        if raw.read(4) != b"PK\x03\x04":
+                            return False
+                return zf.testzip() is None
         except Exception:
             return False
 

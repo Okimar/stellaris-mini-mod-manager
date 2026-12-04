@@ -163,29 +163,70 @@ def find_external_extractor() -> tuple[str, str] | None:
     return None
 
 
+def _zip_has_zero_blocks(archive_path: Path) -> bool:
+    """Проверяет, есть ли в файле обнулённый хвост или нулевые дыры от прерванного скачивания."""
+    try:
+        sz = archive_path.stat().st_size
+        if sz <= 0:
+            return True
+        with archive_path.open("rb") as fh:
+            if sz >= 32:
+                fh.seek(max(0, sz - 32))
+                if fh.read(32) == b"\x00" * 32:
+                    return True
+            if zipfile.is_zipfile(archive_path):
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    for info in zf.infolist():
+                        fh.seek(info.header_offset)
+                        if fh.read(4) == b"\x00\x00\x00\x00":
+                            return True
+    except Exception:
+        pass
+    return False
+
+
+def _run_external_extractor(archive_path: Path, dest_dir: Path, extractor: tuple[str, str]) -> None:
+    kind, exe = extractor
+    cmd = (
+        [exe, "x", "-y", f"-o{dest_dir}", str(archive_path)]
+        if kind == "7z"
+        else [exe, "x", "-o+", "-ibck", "-y", str(archive_path), str(dest_dir) + os.sep]
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    res = subprocess.run(cmd, capture_output=True, creationflags=creationflags)
+    if res.returncode != 0:
+        err_b = res.stderr or res.stdout or b""
+        err_txt = err_b.decode("utf-8", errors="ignore").strip() or err_b.decode("cp1251", errors="ignore").strip()
+        raise RuntimeError(f"Ошибка распаковки ({kind}): {err_txt or f'код {res.returncode}'}")
+
+
 def extract_archive(archive_path: Path, dest_dir: Path) -> None:
     ext = archive_path.suffix.lower()
     if ext == ".zip":
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            zf.extractall(dest_dir)
-        return
+        try:
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(dest_dir)
+            return
+        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error, EOFError) as exc:
+            if _zip_has_zero_blocks(archive_path):
+                raise RuntimeError(
+                    "Архив не докачан (пустые нулевые блоки от прерванной загрузки). Удалите файл и скачайте заново."
+                ) from exc
+            extractor = find_external_extractor()
+            if extractor and (
+                isinstance(exc, NotImplementedError)
+                or ("supported" in str(exc).lower() or "bad magic" in str(exc).lower())
+            ):
+                _run_external_extractor(archive_path, dest_dir, extractor)
+                return
+            raise
 
     extractor = find_external_extractor()
     if not extractor:
         raise RuntimeError(
             f"Для распаковки {ext} нужен WinRAR или 7-Zip (не найдены)."
         )
-
-    kind, exe = extractor
-    if kind == "7z":
-        cmd = [exe, "x", "-y", f"-o{dest_dir}", str(archive_path)]
-    else:
-        cmd = [exe, "x", "-o+", "-ibck", str(archive_path), str(dest_dir) + os.sep]
-
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run(cmd, capture_output=True, text=True, creationflags=creationflags)
-    if res.returncode != 0:
-        raise RuntimeError(f"Ошибка распаковки ({kind}): {res.stderr or res.stdout}")
+    _run_external_extractor(archive_path, dest_dir, extractor)
 
 
 def parse_mod_fields(text: str) -> dict[str, str]:
@@ -1233,9 +1274,14 @@ def _find_matching_existing_mod(
             fields = parse_mod_fields(f.read_text(encoding="utf-8-sig", errors="ignore"))
         except Exception:
             continue
-        if remote_id and fields.get("remote_file_id") == remote_id:
+        existing_rid = fields.get("remote_file_id", "").strip()
+        if remote_id and existing_rid == remote_id:
             return f, fields
-        if name_low and fields.get("name", "").strip().lower() == name_low:
+        if (
+            name_low
+            and fields.get("name", "").strip().lower() == name_low
+            and (not remote_id or not existing_rid or existing_rid == remote_id)
+        ):
             fallback_match = (f, fields)
 
     return fallback_match
@@ -2648,29 +2694,34 @@ class StellarisModManagerApp:
 
         installed_ids: set[str] = set()
         installed_names: set[str] = set()
+        installed_slugs: set[str] = set()
         for info in installed_infos:
-            rid = info.get("remote_file_id", "")
+            rid = str(info.get("remote_file_id") or "").strip()
             if rid:
                 installed_ids.add(rid)
             for fid in re.findall(r"\d{7,12}", info.get("archive_name", "")):
                 installed_ids.add(fid)
-            if info.get("name"):
-                installed_names.add(info["name"].strip().lower())
+            nm = str(info.get("name") or "").strip().lower()
+            if nm:
+                installed_names.add(nm)
+                if not rid:
+                    nm_slug = re.sub(r"[^a-z0-9]+", "", nm)
+                    if len(nm_slug) >= 8:
+                        installed_slugs.add(nm_slug)
 
         changed = False
         close_popups = self.var_auto_close_popup.get()
         for item in self.dl_queue:
             if item["state"] in ("done", "skipped"):
                 continue
-            item_slug = re.sub(r"[^a-z0-9]+", "", item["name"].lower())
-            name_hit = any(
-                item_slug and len(item_slug) >= 8 and (
-                    item_slug in re.sub(r"[^a-z0-9]+", "", n)
-                    or re.sub(r"[^a-z0-9]+", "", n) in item_slug
-                )
-                for n in installed_names
+            item_id = str(item.get("id") or "").strip()
+            item_name_low = str(item.get("name") or "").strip().lower()
+            item_slug = re.sub(r"[^a-z0-9]+", "", item_name_low)
+            id_hit = bool(item_id) and item_id in installed_ids
+            name_hit = (bool(item_name_low) and item_name_low in installed_names) or (
+                len(item_slug) >= 8 and item_slug in installed_slugs
             )
-            if item["id"] in installed_ids or item["name"].strip().lower() in installed_names or name_hit:
+            if id_hit or name_hit:
                 item["state"] = "done"
                 item["status"] = "Установлен ✓"
                 self._undock_captcha_card(item["id"])
@@ -3193,6 +3244,11 @@ class StellarisModManagerApp:
 
     def _run_install_batch(self, archives: list[Path], source_mode: str) -> None:
         if self.is_busy:
+            if source_mode == "manual":
+                messagebox.showinfo(
+                    "Идёт установка",
+                    "Сейчас уже выполняется установка архивов. Подождите завершения или нажмите «Отмена».",
+                )
             return
         self.is_busy = True
         self._cancel_event.clear()
@@ -3241,45 +3297,48 @@ class StellarisModManagerApp:
             errors: list[str] = []
             done = 0
 
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = [pool.submit(process_one, arc) for arc in archives]
-                for fut in as_completed(futures):
-                    arc, sig, info, err = fut.result()
-                    done += 1
-                    if info is not None:
-                        installed.append(info)
-                        if source_mode in ("archives_dir", "downloads") and sig:
-                            processed_updates[arc.name] = sig
-                        label = f"Установка {done}/{total}: {info['name']}"
-                    elif err is not None:
-                        if source_mode == "downloads" and sig:
-                            tries = self._dl_retry_counts.get(arc.name, 0) + 1
-                            self._dl_retry_counts[arc.name] = tries
-                            if tries >= 3:
-                                failed_updates[f"dl:{arc.name}"] = sig
+            try:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = [pool.submit(process_one, arc) for arc in archives]
+                    for fut in as_completed(futures):
+                        arc, sig, info, err = fut.result()
+                        done += 1
+                        if info is not None:
+                            installed.append(info)
+                            if source_mode in ("archives_dir", "downloads") and sig:
+                                processed_updates[arc.name] = sig
+                            label = f"Установка {done}/{total}: {info['name']}"
+                        elif err is not None:
+                            if source_mode == "downloads" and sig:
+                                tries = self._dl_retry_counts.get(arc.name, 0) + 1
+                                self._dl_retry_counts[arc.name] = tries
+                                if tries >= 3:
+                                    failed_updates[f"dl:{arc.name}"] = sig
+                                    errors.append(f"{arc.name}: {err}")
+                            elif source_mode == "archives_dir" and sig:
+                                failed_updates[f"arc:{arc.name}"] = sig
                                 errors.append(f"{arc.name}: {err}")
-                        elif source_mode == "archives_dir" and sig:
-                            failed_updates[f"arc:{arc.name}"] = sig
-                            errors.append(f"{arc.name}: {err}")
+                            else:
+                                errors.append(f"{arc.name}: {err}")
+                            label = f"Установка {done}/{total}: ожидание/ошибка ({arc.name})"
                         else:
-                            errors.append(f"{arc.name}: {err}")
-                        label = f"Установка {done}/{total}: ожидание/ошибка ({arc.name})"
-                    else:
-                        label = f"Отменено ({done}/{total})"
+                            label = f"Отменено ({done}/{total})"
 
-                    self._ui_queue.put(("progress", done, total, label, info is not None))
-
-            self._ui_queue.put(
-                (
-                    "install_done",
-                    source_mode,
-                    installed,
-                    processed_updates,
-                    failed_updates,
-                    errors,
-                    self._cancel_event.is_set(),
+                        self._ui_queue.put(("progress", done, total, label, info is not None))
+            except Exception as exc:
+                errors.append(f"Внутренняя ошибка установки: {exc}")
+            finally:
+                self._ui_queue.put(
+                    (
+                        "install_done",
+                        source_mode,
+                        installed,
+                        processed_updates,
+                        failed_updates,
+                        errors,
+                        self._cancel_event.is_set(),
+                    )
                 )
-            )
 
         threading.Thread(target=coordinator, daemon=True).start()
 

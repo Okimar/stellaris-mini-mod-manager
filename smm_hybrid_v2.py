@@ -1360,16 +1360,7 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
 
         suf = fp.suffix.lower()
         if suf == ".zip":
-            try:
-                # Пока Gopeed не дописал самый конец ZIP (End of Central Directory), zipfile.is_zipfile вернёт False!
-                if not zipfile.is_zipfile(fp):
-                    return False, "downloading"
-                with zipfile.ZipFile(fp, "r") as zf:
-                    if not zf.namelist():
-                        return False, "downloading"
-                return True, "ok"
-            except Exception:
-                return False, "downloading"
+            return (True, "ok") if core.test_archive_integrity(fp) else (False, "downloading")
 
         # Для .rar / .7z проверяем полную целостность (а не только первые 8 байт предвыделенного файла!)
         try:
