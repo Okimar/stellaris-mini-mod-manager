@@ -1029,6 +1029,8 @@ class BridgeJob:
     speed_bps: float = 0.0
     error: str = ""
     reclaim_count: int = 0
+    tab_retry_count: int = 0
+    gopeed_retry_count: int = 0
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
     def to_public_dict(self) -> dict[str, Any]:

@@ -465,6 +465,115 @@ class TestHybridBridgeV2(unittest.TestCase):
         self.assertIn("beta", probe_live)
         self.assertTrue(probe_live["beta"]["reachable"])
 
+    def test_14_sequential_downloads_block_new_tabs_until_finished(self) -> None:
+        bridge = hybrid.HybridBridgeServer(
+            self.root / "dl",
+            logger=self.logger,
+            port=0,
+            max_tabs=3,
+            sequential_downloads=True,
+        )
+        port = bridge.start()
+        try:
+            bridge.enqueue("7001", "First Big Mod", "https://example.test/1")
+            bridge.enqueue("7002", "Second Mod", "https://example.test/2")
+
+            j1 = bridge.claim_next_job("w")
+            self.assertIsNotNone(j1)
+            self.assertEqual(j1.mod_id, "7001")
+            bridge.mark_gopeed_started("7001", "https://example.test/1.zip")
+
+            # Пока 7001 качается, 7002 НЕ должен стартовать ни через claim, ни через wait_job
+            self.assertIsNone(bridge.claim_next_job("w"))
+            c_blk, d_blk = _http_json(
+                f"http://127.0.0.1:{port}/api/wait_job?worker=w&active_tabs=0&timeout=0.2",
+                token=bridge.token,
+            )
+            self.assertEqual(c_blk, 200)
+            self.assertIsNone(d_blk["job"])
+
+            # Переводим в installing — тоже ждём окончания установки
+            bridge.update_external_download_progress("7001", "⚙ Устанавливаю...", state="installing")
+            self.assertIsNone(bridge.claim_next_job("w"))
+
+            # После mark_done следующий мод 7002 мгновенно разблокируется
+            bridge.mark_done("7001")
+            c_ok, d_ok = _http_json(
+                f"http://127.0.0.1:{port}/api/wait_job?worker=w&active_tabs=0&timeout=0.5",
+                token=bridge.token,
+            )
+            self.assertEqual(c_ok, 200)
+            self.assertIsNotNone(d_ok["job"])
+            self.assertEqual(d_ok["job"]["mod_id"], "7002")
+        finally:
+            bridge.stop()
+
+    def test_15_gopeed_stall_auto_retries_and_resumed_download_revives(self) -> None:
+        bridge = hybrid.HybridBridgeServer(self.root / "dl", logger=self.logger, port=0)
+        try:
+            bridge.enqueue("7003", "Gopeed Retry Mod", "https://example.test/3")
+            for expected_attempt in (1, 2):
+                j = bridge.claim_next_job("w")
+                self.assertIsNotNone(j)
+                bridge.mark_gopeed_started("7003", "https://example.test/3.zip")
+                self.assertTrue(bridge.retry_stalled_gopeed("7003", max_retries=2))
+                self.assertEqual(bridge.get_job("7003").state, "queued")
+                self.assertIn(f"({expected_attempt}/2)", bridge.get_job("7003").status_text)
+
+            # На 3-ю неудачу уходит в error, но при возобновлении в Gopeed оживает в downloading -> done
+            j3 = bridge.claim_next_job("w")
+            self.assertIsNotNone(j3)
+            bridge.mark_gopeed_started("7003", "https://example.test/3.zip")
+            self.assertFalse(bridge.retry_stalled_gopeed("7003", max_retries=2))
+            self.assertEqual(bridge.get_job("7003").state, "error")
+
+            self.assertTrue(
+                bridge.update_external_download_progress("7003", "⬇ Качает Gopeed (50.0 МБ)...", state="downloading")
+            )
+            self.assertEqual(bridge.get_job("7003").state, "downloading")
+            bridge.mark_done("7003")
+            self.assertEqual(bridge.get_job("7003").state, "done")
+        finally:
+            bridge.stop()
+
+    def test_16_tab_closed_auto_retries_when_enabled(self) -> None:
+        bridge = hybrid.HybridBridgeServer(
+            self.root / "dl",
+            logger=self.logger,
+            port=0,
+            auto_retry_closed_tabs=True,
+        )
+        try:
+            bridge.enqueue("7004", "Auto Retry Tab", "https://example.test/4")
+            for attempt in (1, 2):
+                j = bridge.claim_next_job("w")
+                self.assertIsNotNone(j)
+                self.assertTrue(bridge.mark_tab_closed("7004"))
+                self.assertEqual(bridge.get_job("7004").state, "queued")
+                self.assertIn(f"({attempt}/2)", bridge.get_job("7004").status_text)
+
+            bridge.claim_next_job("w")
+            self.assertTrue(bridge.mark_tab_closed("7004"))
+            self.assertEqual(bridge.get_job("7004").state, "skipped")
+        finally:
+            bridge.stop()
+
+    def test_17_requeue_stranded_jobs_recovers_orphaned_worker_tabs(self) -> None:
+        bridge = hybrid.HybridBridgeServer(self.root / "dl", logger=self.logger, port=0)
+        try:
+            bridge.enqueue("7005", "Orphan Resolving", "https://example.test/5")
+            bridge.enqueue("7006", "Orphan Captcha", "https://example.test/6")
+            bridge.claim_next_job("w")
+            bridge.claim_next_job("w")
+            bridge.update_status("7006", state="captcha", status_text="⏳ Cloudflare")
+
+            recovered = bridge.requeue_stranded_jobs()
+            self.assertEqual(recovered, 2)
+            self.assertEqual(bridge.get_job("7005").state, "queued")
+            self.assertEqual(bridge.get_job("7006").state, "queued")
+        finally:
+            bridge.stop()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

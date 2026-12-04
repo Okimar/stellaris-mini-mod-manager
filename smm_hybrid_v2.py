@@ -183,6 +183,8 @@ class HybridBridgeServer(core.BridgeServer):
         max_parallel_downloads: int = 3,
         max_tabs: int = 4,
         stale_job_timeout_sec: float = 55.0,
+        sequential_downloads: bool = False,
+        auto_retry_closed_tabs: bool = False,
     ) -> None:
         super().__init__(
             downloads_dir=downloads_dir,
@@ -198,6 +200,8 @@ class HybridBridgeServer(core.BridgeServer):
         self.max_tabs = max(1, min(10, int(max_tabs)))
         self.download_mode: str = "gopeed"
         self.worker_ready: bool = True
+        self.sequential_downloads: bool = bool(sequential_downloads)
+        self.auto_retry_closed_tabs: bool = bool(auto_retry_closed_tabs)
         self.last_ext_seen: float = 0.0
         self.ext_active_tabs: int = 0
         self._wakeup_cond = threading.Condition()
@@ -291,7 +295,9 @@ class HybridBridgeServer(core.BridgeServer):
             job.last_heartbeat = time.monotonic()
             if changed:
                 self._log("external_dl_status", mod_id=mod_id, state=job.state, text=job.status_text)
-            return changed
+        if changed and state in ("done", "skipped", "error"):
+            self._notify_waiters()
+        return changed
 
     def mark_done(self, mod_id: str) -> bool:
         with self._lock:
@@ -301,7 +307,62 @@ class HybridBridgeServer(core.BridgeServer):
             job.state = "done"
             job.status_text = "Установлен ✓"
             self._log("job_marked_done_external", mod_id=mod_id)
-            return True
+        self._notify_waiters()
+        return True
+
+    def report_error(self, mod_id: str, error: str, not_found: bool = False) -> bool:
+        ok = super().report_error(mod_id, error=error, not_found=not_found)
+        if ok:
+            self._notify_waiters()
+        return ok
+
+    def has_active_downloads_or_installs(self) -> bool:
+        with self._lock:
+            return any(j.state in ("downloading", "installing") for j in self._jobs.values())
+
+    def claim_next_job(self, worker_id: str = "ext") -> core.BridgeJob | None:
+        if self.sequential_downloads and self.has_active_downloads_or_installs():
+            return None
+        return super().claim_next_job(worker_id=worker_id)
+
+    def retry_stalled_gopeed(self, mod_id: str, max_retries: int = 2) -> bool:
+        requeued = False
+        with self._lock:
+            job = self._jobs.get(mod_id)
+            if not job or job.state != "downloading":
+                return False
+            job.gopeed_retry_count += 1
+            if job.gopeed_retry_count <= max_retries:
+                job.state = "queued"
+                job.worker_id = ""
+                job.download_url = ""
+                job.claimed_at = 0.0
+                job.last_heartbeat = 0.0
+                job.status_text = f"🔄 Повтор Gopeed ({job.gopeed_retry_count}/{max_retries})..."
+                self._log("gopeed_stall_requeued", level="WARNING", mod_id=mod_id, attempt=job.gopeed_retry_count)
+                requeued = True
+            else:
+                job.state = "error"
+                job.status_text = "⚠ Не началось в Gopeed (2x клик)"
+                self._log("external_dl_status", mod_id=mod_id, state=job.state, text=job.status_text)
+        self._notify_waiters()
+        return requeued
+
+    def requeue_stranded_jobs(self) -> int:
+        cnt = 0
+        with self._lock:
+            for job in self._jobs.values():
+                if job.state in ("resolving", "captcha"):
+                    job.state = "queued"
+                    job.worker_id = ""
+                    job.claimed_at = 0.0
+                    job.last_heartbeat = 0.0
+                    job.status_text = "🔄 Перезапуск воркера..."
+                    cnt += 1
+        if cnt:
+            self._log("worker_crash_requeue", level="WARNING", count=cnt)
+            self._notify_waiters()
+        return cnt
 
     def mark_latest_gopeed_cancelled(self) -> str | None:
         with self._lock:
@@ -373,9 +434,18 @@ class HybridBridgeServer(core.BridgeServer):
             job = self._jobs.get(mod_id)
             if not job or job.state not in ("resolving", "captcha"):
                 return False
-            job.state = "skipped"
-            job.status_text = "Вкладка закрыта (2x клик)"
-            self._log("tab_closed_manually", level="WARNING", mod_id=mod_id)
+            if self.auto_retry_closed_tabs and job.tab_retry_count < 2:
+                job.tab_retry_count += 1
+                job.state = "queued"
+                job.worker_id = ""
+                job.claimed_at = 0.0
+                job.last_heartbeat = 0.0
+                job.status_text = f"🔄 Повтор вкладки ({job.tab_retry_count}/2)..."
+                self._log("tab_closed_requeued", level="WARNING", mod_id=mod_id, attempt=job.tab_retry_count)
+            else:
+                job.state = "skipped"
+                job.status_text = "Вкладка закрыта (2x клик)"
+                self._log("tab_closed_manually", level="WARNING", mod_id=mod_id)
         self._notify_waiters()
         return True
 
@@ -403,7 +473,12 @@ class HybridBridgeServer(core.BridgeServer):
             reclaimed = self.reclaim_stale_jobs()
             if reclaimed > 0:
                 return None
-            if self.worker_ready and not cf_gate and self.ext_active_tabs < self.max_tabs:
+            if (
+                self.worker_ready
+                and not cf_gate
+                and self.ext_active_tabs < self.max_tabs
+                and not (self.sequential_downloads and self.has_active_downloads_or_installs())
+            ):
                 job = self.claim_next_job(worker_id=worker_id)
                 if job is not None:
                     return job
@@ -1046,6 +1121,8 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
         token=bridge_cfg["token"],
         max_parallel_downloads=3,
         max_tabs=init_max_tabs,
+        sequential_downloads=True,
+        auto_retry_closed_tabs=True,
     )
     try:
         bridge.start()
@@ -1362,8 +1439,12 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
         "seen_file_mods": set(),
         "stability": {},       # path_str -> (size, mtime_ns, stable_since_mono)
         "installing": set(),   # mod_ids currently being installed by our worker
+        "validating": set(),   # mod_ids currently undergoing background integrity check
+        "invalid_sig": {},     # path_str -> (size, mtime_ns) already checked incomplete
         "gopeed_alive_ts": 0.0,
         "gopeed_alive_val": True,
+        "worker_restart_at": 0.0,
+        "worker_restarting": False,
     }
     _gopeed_temp_exts = (".gpd", ".gopeed")
     _browser_temp_exts = (".crdownload", ".part", ".tmp", ".download")
@@ -1468,13 +1549,71 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
 
         threading.Thread(target=_worker, name=f"SMM-Install-{mid}", daemon=True).start()
 
+    def _fast_archive_headers_ok(fp: Path) -> bool:
+        """Быстрая (<3 мс) проверка заголовков перед фоновой полной проверкой целостности."""
+        try:
+            suf = fp.suffix.lower()
+            if suf == ".zip":
+                if not zipfile.is_zipfile(fp):
+                    return False
+                with zipfile.ZipFile(fp, "r") as zf:
+                    infos = zf.infolist()
+                    if not infos:
+                        return False
+                    with fp.open("rb") as raw:
+                        for info in infos:
+                            raw.seek(info.header_offset)
+                            if raw.read(4) != b"PK\x03\x04":
+                                return False
+                return True
+            with fp.open("rb") as fh:
+                head = fh.read(8)
+            if suf == ".rar":
+                return head.startswith(b"Rar!")
+            if suf == ".7z":
+                return head.startswith(b"7z\xbc\xaf\x27\x1c")
+            return True
+        except Exception:
+            return False
+
+    def _validate_then_install_async(job_obj: core.BridgeJob, arc_path: Path, sz: int, mtime_ns: int, mb: float) -> None:
+        mid = job_obj.mod_id
+        pkey = str(arc_path)
+        _dl_probe_state["validating"].add(mid)
+
+        def _bg() -> None:
+            try:
+                ready, kind = _is_archive_complete_and_valid(arc_path)
+                if ready:
+                    _dl_probe_state["stability"].pop(pkey, None)
+                    _dl_probe_state["invalid_sig"].pop(pkey, None)
+                    _install_external_archive_immediately(job_obj, arc_path, mb)
+                elif kind == "downloading":
+                    _dl_probe_state["invalid_sig"][pkey] = (sz, mtime_ns)
+            finally:
+                _dl_probe_state["validating"].discard(mid)
+
+        threading.Thread(target=_bg, name=f"SMM-Val-{mid}", daemon=True).start()
+
     def _probe_external_downloads() -> None:
         snap = bridge.snapshot()
-        has_gopeed_dl = any(
-            j["state"] == "downloading" and not (j.get("download_url") or "").startswith("http_python")
-            for j in snap
-        )
-        if bridge.download_mode != "gopeed" and not has_gopeed_dl:
+
+        def _is_watchable_gopeed_job(j: dict[str, Any]) -> bool:
+            st = j["state"]
+            if st == "downloading":
+                return not (j.get("download_url") or "").startswith("http_python")
+            if st == "error":
+                txt = j.get("status_text") or ""
+                mid_j = str(j.get("mod_id") or "")
+                return (
+                    ("Gopeed" in txt)
+                    or (mid_j in _dl_probe_state["seen_file_mods"])
+                    or (bool(j.get("download_url")) and not str(j.get("download_url")).startswith("http_python"))
+                )
+            return False
+
+        watched_jobs = [j for j in snap if _is_watchable_gopeed_job(j)]
+        if bridge.download_mode != "gopeed" and not watched_jobs:
             return
         now = time.monotonic()
         if (now - _dl_probe_state["last_scan"]) < 1.2:
@@ -1499,16 +1638,15 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
         dm_open = bool(dm_clicker and getattr(dm_clicker, "has_open_dm_dialog", lambda: False)())
         stab_map: dict[str, tuple[int, int, float]] = _dl_probe_state["stability"]
 
-        for j_pub in snap:
-            if j_pub["state"] != "downloading":
-                continue
+        for j_pub in watched_jobs:
             mid = j_pub["mod_id"]
-            if mid in _dl_probe_state["installing"]:
+            if mid in _dl_probe_state["installing"] or mid in _dl_probe_state["validating"]:
                 continue
             job_obj = bridge.get_job(mid)
             if not job_obj:
                 continue
 
+            was_errored = (j_pub["state"] == "error")
             exp_stem = _expected_filename_stem(job_obj.download_url)
             matched = [
                 row for row in files_info
@@ -1536,12 +1674,12 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
                     )
                     if has_gpd_for_arc:
                         mb = sz / (1024 * 1024)
-                        bridge.update_external_download_progress(mid, f"⬇ Качает Gopeed ({mb:.1f} МБ)...")
+                        bridge.update_external_download_progress(mid, f"⬇ Качает Gopeed ({mb:.1f} МБ)...", state="downloading")
                         handled = True
                         break
                     if has_br_for_arc:
                         mb = sz / (1024 * 1024)
-                        bridge.update_external_download_progress(mid, f"⬇ Качает Vivaldi ({mb:.1f} МБ)...")
+                        bridge.update_external_download_progress(mid, f"⬇ Качает Vivaldi ({mb:.1f} МБ)...", state="downloading")
                         handled = True
                         break
 
@@ -1550,36 +1688,39 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
                     prev = stab_map.get(pkey)
                     if prev is None or prev[0] != sz or prev[1] != mtime_ns:
                         stab_map[pkey] = (sz, mtime_ns, now)
-                        bridge.update_external_download_progress(mid, f"⬇ Качает Gopeed ({mb:.1f} МБ)...")
+                        _dl_probe_state["invalid_sig"].pop(pkey, None)
+                        bridge.update_external_download_progress(mid, f"⬇ Качает Gopeed ({mb:.1f} МБ)...", state="downloading")
                         handled = True
                         break
 
                     stable_sec = now - prev[2]
                     if stable_sec < 1.8:
-                        bridge.update_external_download_progress(mid, f"⬇ Качает Gopeed ({mb:.1f} МБ)...")
+                        if not was_errored:
+                            bridge.update_external_download_progress(mid, f"⬇ Качает Gopeed ({mb:.1f} МБ)...")
                         handled = True
                         break
 
-                    ready, kind = _is_archive_complete_and_valid(fp)
-                    if kind == "no_file" and stable_sec >= 2.5:
-                        logger.event("installer", "gopeed_no_file_deleted", level="WARNING", mod_id=mid, file=fp.name, size=sz)
-                        try:
-                            fp.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        stab_map.pop(pkey, None)
-                        bridge.update_external_download_progress(mid, "✕ Удалён на ModsBase", state="skipped")
-                        handled = True
-                        break
-                    if ready:
-                        # Архив полностью скачан и валиден — УСТАНАВЛИВАЕМ СРАЗУ, НИЧЕГО НЕ ЖДЁМ!
-                        stab_map.pop(pkey, None)
-                        _install_external_archive_immediately(job_obj, fp, mb)
+                    if sz <= 2048:
+                        ready, kind = _is_archive_complete_and_valid(fp)
+                        if kind == "no_file" and stable_sec >= 2.5:
+                            logger.event("installer", "gopeed_no_file_deleted", level="WARNING", mod_id=mid, file=fp.name, size=sz)
+                            try:
+                                fp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            stab_map.pop(pkey, None)
+                            bridge.update_external_download_progress(mid, "✕ Удалён на ModsBase", state="skipped")
+                            handled = True
+                            break
+
+                    if _dl_probe_state["invalid_sig"].get(pkey) != (sz, mtime_ns) and _fast_archive_headers_ok(fp):
+                        _validate_then_install_async(job_obj, fp, sz, mtime_ns, mb)
                         handled = True
                         break
 
-                    # Файл предвыделен/неполон — проверяем, не остановлен ли Gopeed
-                    if (stable_sec >= 45.0 and not _is_gopeed_process_alive(now)) or stable_sec >= 120.0:
+                    # Файл предвыделен/неполон — помечаем как остановленный, НО продолжаем следить, если нажмут Продолжить!
+                    stall_sec = 180.0 if _is_gopeed_process_alive(now) else 45.0
+                    if not was_errored and stable_sec >= stall_sec:
                         logger.event(
                             "ui_status",
                             "gopeed_file_stalled",
@@ -1603,21 +1744,22 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
                 if gpd_hits:
                     sz_disp = gpd_hits[0][2]
                     mb = sz_disp / (1024 * 1024)
-                    bridge.update_external_download_progress(mid, f"⬇ Качает Gopeed ({mb:.1f} МБ)...")
+                    bridge.update_external_download_progress(mid, f"⬇ Качает Gopeed ({mb:.1f} МБ)...", state="downloading")
                     continue
                 if br_hits:
                     mb = br_hits[0][2] / (1024 * 1024)
-                    bridge.update_external_download_progress(mid, f"⬇ Качает Vivaldi ({mb:.1f} МБ)...")
+                    bridge.update_external_download_progress(mid, f"⬇ Качает Vivaldi ({mb:.1f} МБ)...", state="downloading")
                     continue
-                if arc_hits:
+                if arc_hits and not was_errored:
                     mb = arc_hits[0][2] / (1024 * 1024)
                     bridge.update_external_download_progress(mid, f"⬇ Качает Gopeed ({mb:.1f} МБ)...")
                 continue
 
-            # Если прошло >30с с момента отправки в Gopeed, файла в Downloads нет и диалог Gopeed не открыт
+            # Если прошло >30с с момента отправки в Gopeed, файла в Downloads нет и диалог Gopeed не открыт — пробуем заново!
             age = now - (job_obj.claimed_at or job_obj.last_heartbeat or now)
             if (
-                mid not in _dl_probe_state["seen_file_mods"]
+                not was_errored
+                and mid not in _dl_probe_state["seen_file_mods"]
                 and not dm_open
                 and age >= 30.0
                 and "Не началось" not in job_obj.status_text
@@ -1630,11 +1772,7 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
                     wait_sec=round(age, 1),
                     prev_text=job_obj.status_text,
                 )
-                bridge.update_external_download_progress(
-                    mid,
-                    "⚠ Не началось в Gopeed (2x клик)",
-                    state="error",
-                )
+                bridge.retry_stalled_gopeed(mid, max_retries=2)
 
     # Периодическая синхронизация статусов из BridgeServer в таблицу dl_tree (каждые 400мс)
     def _sync_bridge_to_ui() -> None:
@@ -1690,6 +1828,31 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
                 app.var_captcha_board_info.set(info_txt)
         except Exception:
             pass
+
+        # Сторож очереди: если воркер упал/закрылся, а в очереди остались задачи и нет активных загрузок — перезапускаем воркер
+        if (
+            worker_desktop is not None
+            and (q_n > 0 or active_n > dl_n)
+            and dl_n == 0
+            and not worker_desktop.is_running
+            and not getattr(app, "_smm_ping_in_flight", False)
+            and not _dl_probe_state["worker_restarting"]
+            and (time.monotonic() - float(_dl_probe_state["worker_restart_at"])) >= 5.0
+        ):
+            _dl_probe_state["worker_restarting"] = True
+            _dl_probe_state["worker_restart_at"] = time.monotonic()
+            bridge.set_worker_ready(False)
+            bridge.requeue_stranded_jobs()
+
+            def _restart_worker_bg() -> None:
+                try:
+                    ok = worker_desktop.ensure_started()
+                    if not getattr(app, "_app_closing", False):
+                        bridge.set_worker_ready(bool(ok))
+                finally:
+                    _dl_probe_state["worker_restarting"] = False
+
+            threading.Thread(target=_restart_worker_bg, name="SMM-AutoRestartWorker2", daemon=True).start()
 
         app.root.after(400, _sync_bridge_to_ui)
 
