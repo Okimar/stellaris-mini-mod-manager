@@ -438,6 +438,33 @@ class TestHybridBridgeV2(unittest.TestCase):
         self.assertEqual(dummy.dl_queue[2]["state"], "done")
         self.assertEqual(dummy.dl_queue[3]["state"], "queued")
 
+    def test_13_skymods_service_ping_and_beta_fallback(self) -> None:
+        import stellaris_mod_manager as smm
+        import smm_worker_desktop as wd
+
+        self.assertIn("/stellaris?q=", wd.WORKER_CONTENT_JS)
+        self.assertIn(r"\/stellaris\/", wd.WORKER_CONTENT_JS)
+        self.assertIn("/stellaris?q=", hybrid.CONTENT_JS_V33)
+
+        probe_only_beta = {
+            "smods": {"key": "smods", "label": "stellaris.smods.ru", "reachable": False, "direct_ok": False, "status": 0, "latency_ms": 4000},
+            "beta": {"key": "beta", "label": "beta.skymods.io", "reachable": True, "direct_ok": True, "status": 200, "latency_ms": 420},
+        }
+        self.assertEqual(smm.choose_skymods_source(probe_only_beta, "auto"), "beta")
+        self.assertEqual(smm.choose_skymods_source(probe_only_beta, "smods"), "beta")
+        self.assertEqual(smm.choose_skymods_source(probe_only_beta, "beta"), "beta")
+
+        probe_all_down = {
+            "smods": {"key": "smods", "label": "stellaris.smods.ru", "reachable": False, "direct_ok": False, "status": 0, "latency_ms": 4000},
+            "beta": {"key": "beta", "label": "beta.skymods.io", "reachable": False, "direct_ok": False, "status": 0, "latency_ms": 4000},
+        }
+        self.assertIsNone(smm.choose_skymods_source(probe_all_down, "auto"))
+
+        probe_live = smm.probe_skymods_services(timeout=5.0, use_cache=False)
+        self.assertIn("smods", probe_live)
+        self.assertIn("beta", probe_live)
+        self.assertTrue(probe_live["beta"]["reachable"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -525,26 +525,204 @@ def _extract_host_link(html_text: str, mod_id: str) -> str | None:
     return None
 
 
+_SKYMODS_PING_LOCK = threading.Lock()
+_SKYMODS_PING_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_SKYMODS_ENDPOINTS: dict[str, tuple[str, str]] = {
+    "smods": ("stellaris.smods.ru", "https://stellaris.smods.ru/"),
+    "beta": ("beta.skymods.io", "https://beta.skymods.io/stellaris"),
+}
+
+
+def _check_single_skymods_service(key: str, label: str, url: str, timeout: float = 4.0) -> dict[str, Any]:
+    t0 = time.monotonic()
+    hdrs = {"User-Agent": HTTP_HEADERS["User-Agent"]}
+    for method in ("HEAD", "GET"):
+        try:
+            req = urllib.request.Request(url, method=method, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                code = int(getattr(resp, "status", 200) or 200)
+                if method == "GET":
+                    resp.read(512)
+                ms = round((time.monotonic() - t0) * 1000)
+                return {
+                    "key": key,
+                    "label": label,
+                    "url": url,
+                    "reachable": 200 <= code < 400,
+                    "direct_ok": 200 <= code < 400,
+                    "status": code,
+                    "latency_ms": ms,
+                    "error": "",
+                }
+        except urllib.error.HTTPError as he:
+            if he.code == 405 and method == "HEAD":
+                continue
+            ms = round((time.monotonic() - t0) * 1000)
+            srv = str(he.headers.get("Server") or "").lower()
+            is_cf = ("cloudflare" in srv) or bool(he.headers.get("CF-Ray")) or bool(he.headers.get("cf-mitigated"))
+            # 403/429/503 от Cloudflare доступны из браузера; 520-526/451/500/502/504 — недоступны
+            cf_browser_ok = is_cf and he.code in (403, 429, 503)
+            return {
+                "key": key,
+                "label": label,
+                "url": url,
+                "reachable": cf_browser_ok,
+                "direct_ok": False,
+                "status": int(he.code),
+                "latency_ms": ms,
+                "error": f"HTTP {he.code}",
+            }
+        except Exception as exc:
+            ms = round((time.monotonic() - t0) * 1000)
+            return {
+                "key": key,
+                "label": label,
+                "url": url,
+                "reachable": False,
+                "direct_ok": False,
+                "status": 0,
+                "latency_ms": ms,
+                "error": str(exc)[:80],
+            }
+    return {
+        "key": key,
+        "label": label,
+        "url": url,
+        "reachable": False,
+        "direct_ok": False,
+        "status": 0,
+        "latency_ms": round((time.monotonic() - t0) * 1000),
+        "error": "no response",
+    }
+
+
+def get_cached_skymods_probe(max_age_sec: float = 45.0) -> dict[str, dict[str, Any]] | None:
+    with _SKYMODS_PING_LOCK:
+        ts = float(_SKYMODS_PING_CACHE.get("ts") or 0.0)
+        data = _SKYMODS_PING_CACHE.get("data")
+        if data and (time.monotonic() - ts) < max_age_sec:
+            return dict(data)
+    return None
+
+
+def probe_skymods_services(timeout: float = 4.0, use_cache: bool = True, max_age_sec: float = 45.0) -> dict[str, dict[str, Any]]:
+    """Пингует зеркала Skymods (stellaris.smods.ru и beta.skymods.io) перед подключением."""
+    if use_cache:
+        cached = get_cached_skymods_probe(max_age_sec=max_age_sec)
+        if cached is not None:
+            return cached
+
+    results: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=len(_SKYMODS_ENDPOINTS)) as pool:
+        futs = {
+            pool.submit(_check_single_skymods_service, k, lbl, u, timeout): k
+            for k, (lbl, u) in _SKYMODS_ENDPOINTS.items()
+        }
+        for fut, k in futs.items():
+            try:
+                results[k] = fut.result()
+            except Exception as exc:
+                lbl, u = _SKYMODS_ENDPOINTS[k]
+                results[k] = {
+                    "key": k,
+                    "label": lbl,
+                    "url": u,
+                    "reachable": False,
+                    "direct_ok": False,
+                    "status": 0,
+                    "latency_ms": 0,
+                    "error": str(exc)[:80],
+                }
+
+    with _SKYMODS_PING_LOCK:
+        _SKYMODS_PING_CACHE["ts"] = time.monotonic()
+        _SKYMODS_PING_CACHE["data"] = dict(results)
+    log_event(
+        "PING_SERVICES "
+        + " ".join(
+            f"{k}=ok({v.get('status')},{v.get('latency_ms')}ms)" if v.get("reachable") else f"{k}=fail({v.get('error') or v.get('status')})"
+            for k, v in results.items()
+        )
+    )
+    return results
+
+
+def choose_skymods_source(probe: dict[str, dict[str, Any]] | None, source_pref: str = "auto") -> str | None:
+    """Выбирает доступный сервис поиска модов ('smods' | 'beta' | None)."""
+    if not probe:
+        return "beta" if source_pref == "beta" else "smods"
+    s_ok = bool(probe.get("smods", {}).get("reachable"))
+    b_ok = bool(probe.get("beta", {}).get("reachable"))
+    s_direct = bool(probe.get("smods", {}).get("direct_ok"))
+    b_direct = bool(probe.get("beta", {}).get("direct_ok"))
+
+    if source_pref == "beta":
+        if b_ok:
+            return "beta"
+        return "smods" if s_ok else None
+    if source_pref == "smods":
+        if s_ok:
+            return "smods"
+        return "beta" if b_ok else None
+
+    if b_ok and not s_ok:
+        return "beta"
+    if b_direct and not s_direct:
+        return "beta"
+    if s_ok:
+        return "smods"
+    if b_ok:
+        return "beta"
+    return None
+
+
+def format_skymods_ping_summary(probe: dict[str, dict[str, Any]], chosen: str | None) -> str:
+    parts = []
+    for k in ("beta", "smods"):
+        info = probe.get(k, {})
+        lbl = info.get("label", k)
+        if info.get("reachable"):
+            tag = "✓" if info.get("direct_ok") else "CF✓"
+            parts.append(f"{lbl} {tag} ({info.get('latency_ms', 0)}мс)")
+        else:
+            parts.append(f"{lbl} ✕")
+    if chosen == "beta":
+        return f"Сервис: beta.skymods.io ({', '.join(parts)})"
+    if chosen == "smods":
+        return f"Сервис: stellaris.smods.ru ({', '.join(parts)})"
+    return f"⚠ Сервисы недоступны ({', '.join(parts)})"
+
+
 def resolve_skymods_url(mod_id: str, mod_name: str, source_pref: str = "auto") -> tuple[str, str]:
-    """Ищет прямую ссылку modsbase.com в фоне; если закрыто Cloudflare — открывает поиск с автокликером."""
+    """Ищет прямую ссылку modsbase.com в фоне с учётом доступности зеркал (smods.ru и beta.skymods.io)."""
     q_id = urllib.parse.quote(mod_id)
     smods_search = f"https://stellaris.smods.ru/?s={q_id}&app=281990"
     smods_api = f"https://stellaris.smods.ru/wp-json/wp/v2/posts?search={q_id}"
-    beta_search = f"https://beta.skymods.io/?smm_id={q_id}#smm_id={q_id}"
+    beta_search = f"https://beta.skymods.io/stellaris?q={q_id}"
     smods_fallback = f"https://stellaris.smods.ru/?s={q_id}&app=281990#smm_id={q_id}"
 
-    if source_pref == "beta":
+    probe = probe_skymods_services(timeout=3.5, use_cache=True)
+    chosen = choose_skymods_source(probe, source_pref)
+
+    if chosen == "beta" or (source_pref == "beta" and chosen is None):
         order = [("beta.skymods.io", beta_search)]
-        fallback = (beta_search, "beta.skymods.io (автопоиск)")
+        if probe.get("smods", {}).get("reachable"):
+            order.extend([("smods API", smods_api), ("stellaris.smods.ru", smods_search)])
+        fallback = (beta_search, "beta.skymods.io")
     elif source_pref == "smods":
-        order = [("smods API", smods_api), ("stellaris.smods.ru", smods_search)]
+        order = [("smods API", smods_api), ("stellaris.smods.ru", smods_search), ("beta.skymods.io", beta_search)]
         fallback = (smods_fallback, "stellaris.smods.ru (автоклик)")
     else:
         order = [
+            ("beta.skymods.io", beta_search),
             ("smods API", smods_api),
             ("stellaris.smods.ru", smods_search),
         ]
-        fallback = (smods_fallback, "stellaris.smods.ru (автоклик)")
+        fallback = (
+            (beta_search, "beta.skymods.io")
+            if chosen == "beta"
+            else (smods_fallback, "stellaris.smods.ru (автоклик)")
+        )
 
     for src_name, url in order:
         try:
@@ -554,6 +732,17 @@ def resolve_skymods_url(mod_id: str, mod_name: str, source_pref: str = "auto") -
             direct = _extract_host_link(page, mod_id)
             if direct:
                 return direct, f"{src_name} → modsbase"
+
+            if "beta.skymods.io" in url:
+                rel_hits = re.findall(r'href=["\'](/stellaris/\d+)(?:#[^"\']*)?["\']', page)
+                for rel in rel_hits[:2]:
+                    try:
+                        post_html = _http_fetch_get(f"https://beta.skymods.io{rel}", timeout=10)
+                        direct = _extract_host_link(post_html, mod_id)
+                        if direct:
+                            return direct, f"{src_name} → modsbase"
+                    except Exception:
+                        continue
 
             if "stellaris.smods.ru" in url and "wp-json" not in url:
                 post_links = re.findall(r'https?://stellaris\.smods\.ru/archives/\d+/?', page)
@@ -2555,8 +2744,12 @@ class StellarisModManagerApp:
         self.root.update_idletasks()
 
         def worker() -> None:
-            resolved = resolve_steam_items(ids)
-            self._ui_queue.put(("steam_resolved", resolved, auto_start))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_steam = pool.submit(resolve_steam_items, ids)
+                fut_ping = pool.submit(probe_skymods_services, 4.0, False)
+                resolved = fut_steam.result()
+                probe = fut_ping.result()
+            self._ui_queue.put(("steam_resolved", resolved, auto_start, probe))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3356,7 +3549,8 @@ class StellarisModManagerApp:
                         self._pending_live_refresh = True
 
                 elif kind == "steam_resolved":
-                    _, resolved, auto_start = msg
+                    _, resolved, auto_start, *rest = msg
+                    probe = rest[0] if rest else None
                     if not self.is_busy:
                         self.progress.stop()
                         self.progress.configure(mode="determinate", value=0)
@@ -3364,9 +3558,12 @@ class StellarisModManagerApp:
                         self.btn_parse_links.configure(
                             state="normal", text="▶ Разобрать ссылки и открыть капчи"
                         )
+                    chosen_src = choose_skymods_source(probe, self.var_skymods_source.get()) if probe else "smods"
+                    ping_note = format_skymods_ping_summary(probe, chosen_src) if probe else ""
                     if resolved:
                         self.txt_links.delete("1.0", "end")
-                        self.var_dl_busy.set(f"✓ Получено модов из Steam: {len(resolved)}")
+                        suffix = f" | {ping_note}" if ping_note else ""
+                        self.var_dl_busy.set(f"✓ Получено модов из Steam: {len(resolved)}{suffix}")
                     else:
                         self.var_dl_busy.set("⚠ Steam не ответил — попробуйте ещё раз.")
                     existing_q = {item["id"] for item in self.dl_queue}
@@ -3415,7 +3612,15 @@ class StellarisModManagerApp:
                         + (f" (пропущено уже установленных: {skipped})" if skipped else "")
                     )
                     if auto_start and added > 0:
-                        self.open_next_captcha_batch()
+                        if probe is not None and chosen_src is None:
+                            self.var_status.set(ping_note or "⚠ Сервисы скачивания не отвечают.")
+                            messagebox.showwarning(
+                                "Сервисы недоступны",
+                                "Не удалось достучаться ни до stellaris.smods.ru, ни до beta.skymods.io.\n"
+                                "Проверьте интернет/VPN и попробуйте снова («След. пачка»).",
+                            )
+                        else:
+                            self.open_next_captcha_batch()
 
                 elif kind == "captcha_opened":
                     _, wid, url, src_label, hwnd, stealth = msg

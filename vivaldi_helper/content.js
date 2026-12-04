@@ -165,21 +165,22 @@
           acted = true;
           clearInterval(timer);
           sendStatus("resolving", "🔎 Поиск на beta.skymods.io...");
-          location.href = `https://beta.skymods.io/search?q=${encodeURIComponent(modId)}`;
+          location.href = `https://beta.skymods.io/stellaris?q=${encodeURIComponent(modId)}`;
         }
       }, 400);
       return;
     }
 
-    // --- 2. Skymods.io ---
+    // --- 2. Skymods.io / beta.skymods.io ---
     if (isSkymods) {
       let acted = false;
-      sendStatus("resolving", "🔎 Поиск на skymods.io...");
+      sendStatus("resolving", "🔎 Поиск на beta.skymods.io...");
+      sendLog("visit_skymods", { url: location.href });
 
       const timer = setInterval(() => {
         if (acted) return;
         if (isChallengePage()) {
-          waitManualChallenge("skymods.io");
+          waitManualChallenge("beta.skymods.io");
           return;
         }
         if (manualNoticeSent) {
@@ -187,16 +188,23 @@
           try { chrome.runtime.sendMessage({ type: "smm_cf_cleared", site: "skymods.io" }); } catch {}
         }
 
-        const links = Array.from(document.querySelectorAll("a[href]"));
-        const hostLink = links.find((a) =>
-          a.href.toLowerCase().includes("modsbase.com/") ||
-          a.href.toLowerCase().includes("sharemods.com/") ||
-          a.href.toLowerCase().includes("/download")
+        const links = Array.from(document.querySelectorAll("a[href]")).filter(
+          (a) => !a.closest("header, nav")
         );
+        const hostLink = links.find((a) => {
+          const h = (a.href || "").toLowerCase();
+          return (
+            h.includes("modsbase.com/") ||
+            h.includes("sharemods.com/") ||
+            h.includes("modsfile.com/") ||
+            h.includes("/download")
+          );
+        });
         if (hostLink) {
           acted = true;
           clearInterval(timer);
           sendStatus("resolving", "➡ Переход на ModsBase...");
+          showBanner("➡ Переход на ModsBase...", "#0f766e");
           clickOrGo(hostLink);
           return;
         }
@@ -209,15 +217,23 @@
           return;
         }
 
-        if (location.pathname.startsWith("/search")) {
-          const cardLink = links.find((a) => {
-            const h = (a.getAttribute("href") || "").toLowerCase();
-            return (h.includes("/mod/") || h.includes("/game/")) && !h.includes("/search");
-          });
-          if (cardLink) {
+        const p = (location.pathname || "").toLowerCase();
+        if (p.startsWith("/search") || p === "/stellaris" || p === "/") {
+          const allHrefs = Array.from(document.querySelectorAll("a[href]"))
+            .filter((a) => !a.closest("header, nav"))
+            .map((a) => (a.getAttribute("href") || "").split("#")[0])
+            .filter(Boolean);
+          const cleanMod =
+            allHrefs.find((h) => /^\/stellaris\/\d+$/i.test(h)) ||
+            allHrefs.find((h) => {
+              const low = h.toLowerCase();
+              return (low.includes("/mod/") || low.includes("/game/")) && !low.includes("/search");
+            });
+          if (cleanMod) {
             acted = true;
             clearInterval(timer);
-            clickOrGo(cardLink);
+            sendStatus("resolving", "➡ Открываю страницу мода...");
+            location.href = cleanMod.startsWith("http") ? cleanMod : (location.origin + cleanMod);
           }
         }
       }, 400);
