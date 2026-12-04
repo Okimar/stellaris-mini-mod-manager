@@ -202,6 +202,8 @@ class HybridBridgeServer(core.BridgeServer):
         self.worker_ready: bool = True
         self.sequential_downloads: bool = bool(sequential_downloads)
         self.auto_retry_closed_tabs: bool = bool(auto_retry_closed_tabs)
+        self.auto_next_enabled: bool = True
+        self._manual_batch_remaining: int = 0
         self.last_ext_seen: float = 0.0
         self.ext_active_tabs: int = 0
         self._wakeup_cond = threading.Condition()
@@ -220,6 +222,34 @@ class HybridBridgeServer(core.BridgeServer):
         self.download_mode = m
         self._log("download_mode_changed", mode=m)
         self._notify_waiters()
+
+    def set_auto_next(self, enabled: bool) -> None:
+        val = bool(enabled)
+        with self._lock:
+            self.auto_next_enabled = val
+            if val:
+                self._manual_batch_remaining = 0
+        self._log("auto_next_changed", enabled=val)
+        if val:
+            self._notify_waiters()
+
+    def grant_manual_batch(self, count: int) -> int:
+        cnt = max(1, int(count))
+        with self._lock:
+            self._manual_batch_remaining = max(self._manual_batch_remaining, cnt)
+            cur = self._manual_batch_remaining
+        self._log("manual_batch_granted", count=cur)
+        self._notify_waiters()
+        return cur
+
+    def update_queued_url(self, mod_id: str, url: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(mod_id)
+            if not job or job.state != "queued":
+                return False
+            job.smods_url = url
+            self._log("queued_url_updated", mod_id=mod_id, url=url[:120])
+            return True
 
     def update_status(self, mod_id: str, state: str = "", status_text: str = "") -> bool:
         with self._lock:
@@ -320,10 +350,22 @@ class HybridBridgeServer(core.BridgeServer):
         with self._lock:
             return any(j.state in ("downloading", "installing") for j in self._jobs.values())
 
+    def _can_claim_more_slots(self) -> bool:
+        with self._lock:
+            return self.auto_next_enabled or self._manual_batch_remaining > 0
+
     def claim_next_job(self, worker_id: str = "ext") -> core.BridgeJob | None:
         if self.sequential_downloads and self.has_active_downloads_or_installs():
             return None
-        return super().claim_next_job(worker_id=worker_id)
+        with self._lock:
+            if not self.auto_next_enabled and self._manual_batch_remaining <= 0:
+                return None
+        job = super().claim_next_job(worker_id=worker_id)
+        if job is not None and not self.auto_next_enabled:
+            with self._lock:
+                if not self.auto_next_enabled and self._manual_batch_remaining > 0:
+                    self._manual_batch_remaining -= 1
+        return job
 
     def retry_stalled_gopeed(self, mod_id: str, max_retries: int = 2) -> bool:
         requeued = False
@@ -419,6 +461,7 @@ class HybridBridgeServer(core.BridgeServer):
         with self._lock:
             self._jobs.clear()
             self._order.clear()
+            self._manual_batch_remaining = 0
         self._notify_waiters()
 
     def touch_heartbeat(self, mod_id: str) -> bool:
@@ -476,6 +519,7 @@ class HybridBridgeServer(core.BridgeServer):
             if (
                 self.worker_ready
                 and not cf_gate
+                and self._can_claim_more_slots()
                 and self.ext_active_tabs < self.max_tabs
                 and not (self.sequential_downloads and self.has_active_downloads_or_installs())
             ):
@@ -989,20 +1033,38 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
     if isinstance(cfg_dict, dict) and cfg_dict.get("hybrid_dl_mode") in ("gopeed", "python"):
         init_dl_mode = str(cfg_dict["hybrid_dl_mode"])
 
+    install_lock = threading.Lock()
+    runtime_cfg_lock = threading.Lock()
+    runtime_cfg: dict[str, Any] = {
+        "user_dir": app.get_user_dir(),
+        "storage_dir": app.get_storage_dir(),
+        "move_downloads": bool(app.var_move_downloads.get()),
+        "downloads_dir": app.var_downloads_dir.get().strip(),
+        "browser_exe": app.var_browser_exe.get().strip(),
+    }
+    installing_paths: set[str] = set()
+    setattr(app, "_smm_installing_paths", installing_paths)
+
+    def _get_cached_runtime_str(key: str) -> str:
+        with runtime_cfg_lock:
+            return str(runtime_cfg.get(key) or "")
+
     worker_desktop = None
     try:
         import smm_worker_desktop as _wd  # type: ignore
 
         wcfg = _wd.ensure_worker_extension(base_dir, port=_wd.WORKER_BRIDGE_PORT, download_mode=init_dl_mode)
         bridge_cfg = {"port": wcfg["port"], "token": wcfg["token"]}
+        allow_iso = bool(getattr(app, "var_stealth_mode", None) and app.var_stealth_mode.get())
         worker_desktop = _wd.IsolatedWorkerDesktop(
             base_dir=base_dir,
-            browser_exe_fn=lambda: app.var_browser_exe.get().strip(),
-            downloads_dir_fn=lambda: app.var_downloads_dir.get().strip(),
+            browser_exe_fn=lambda: _get_cached_runtime_str("browser_exe"),
+            downloads_dir_fn=lambda: _get_cached_runtime_str("downloads_dir"),
             ext_dir=Path(wcfg["ext_dir"]),
             logger=logger,
             prefer_virtual_desktop=True,
             transfer_extensions=True,
+            allow_isolation=allow_iso,
         )
         setattr(app, "_smm_worker_desktop", worker_desktop)
         logger.event("hybrid", "isolated_desktop2_enabled", port=bridge_cfg["port"], dl_mode=init_dl_mode)
@@ -1022,28 +1084,19 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
         except Exception:
             continue
 
-    install_lock = threading.Lock()
-    runtime_cfg_lock = threading.Lock()
-    runtime_cfg: dict[str, Any] = {
-        "user_dir": app.get_user_dir(),
-        "storage_dir": app.get_storage_dir(),
-        "move_downloads": bool(app.var_move_downloads.get()),
-        "downloads_dir": app.var_downloads_dir.get().strip(),
-    }
-    installing_paths: set[str] = set()
-    setattr(app, "_smm_installing_paths", installing_paths)
-
     def _refresh_runtime_cfg() -> None:
         try:
             ud = app.get_user_dir()
             sd = app.get_storage_dir()
             mv = bool(app.var_move_downloads.get())
             dl = app.var_downloads_dir.get().strip()
+            br = app.var_browser_exe.get().strip()
             with runtime_cfg_lock:
                 runtime_cfg["user_dir"] = ud
                 runtime_cfg["storage_dir"] = sd
                 runtime_cfg["move_downloads"] = mv
                 runtime_cfg["downloads_dir"] = dl
+                runtime_cfg["browser_exe"] = br
         except Exception:
             pass
 
@@ -1132,6 +1185,11 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
         bridge.start()
 
     bridge.set_download_mode(init_dl_mode)
+    if hasattr(app, "var_auto_next_popup"):
+        try:
+            bridge.set_auto_next(bool(app.var_auto_next_popup.get()))
+        except Exception:
+            pass
     if worker_desktop is not None:
         bridge.set_worker_ready(bool(worker_desktop.is_running))
     setattr(app, "_smm_hybrid_bridge", bridge)
@@ -1212,6 +1270,7 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
                 it["status"] = "В очереди"
                 _dl_probe_state["seen_file_mods"].discard(wid)
                 bridge.enqueue(wid, name, url)
+                bridge.update_queued_url(wid, url)
             if queued_now:
                 self._redraw_dl_tree()
             return True
@@ -1413,6 +1472,13 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
     # Отключаем старый Win32-опросник (в гибриде всё идёт через HTTP-мост)
     app._poll_stealth_windows = types.MethodType(lambda _self: None, app)
 
+    # Скрываем устаревшие v1-переключатели, которые в Hybrid v2 не нужны (иначе путают)
+    for _dead_w in getattr(app, "_smm_v1_only_widgets", ()):
+        try:
+            _dead_w.pack_forget()
+        except Exception:
+            pass
+
     try:
         app.root.protocol("WM_DELETE_WINDOW", app._on_app_close)
     except Exception:
@@ -1422,12 +1488,15 @@ def _attach_hybrid_engine(app: object) -> tuple[HybridBridgeServer, core.SMMLogg
     lbl_empty = getattr(app, "lbl_captcha_empty", None)
     if lbl_empty is not None:
         try:
+            iso_on = bool(getattr(app, "var_stealth_mode", None) and app.var_stealth_mode.get())
             lbl_empty.configure(
                 text=(
                     "Режим изолированного 2-го рабочего стола активен!\n\n"
                     "Твой основной Vivaldi и фокус на рабочем столе №1 полностью изолированы.\n"
                     "Воркер запускается на Столе #2 при старте скачивания и автоматически\n"
                     "удаляет и браузер, и сам Стол #2 при закрытии программы (включая крестик / cmd)."
+                    if iso_on
+                    else "Обычный режим (без 2-го рабочего стола): воркер запускается в свёрнутом окне на этом экране."
                 )
             )
         except Exception:
@@ -1910,18 +1979,31 @@ def _build_or_update_header(
         nxt = THEME_ORDER[(idx + 1) % len(THEME_ORDER)]
         _apply_palette_now(app, nxt, save=True)
 
+    def _tip(widget: object, text: str) -> None:
+        fn = getattr(app, "_smm_attach_tooltip", None)
+        if callable(fn):
+            try:
+                fn(widget, text)
+            except Exception:
+                pass
+
     btn_theme = ttk.Button(inner, text=f"🎨 {p['title']}", style="Header.TButton", command=_cycle_palette, cursor="hand2")
     btn_theme.pack(side="right", padx=(0, 8), pady=8)
+    _tip(btn_theme, "Переключить цветовую тему интерфейса по кругу (Лесной / Океан / Янтарь / Графит).")
 
+    btn_log_v2 = None
     if logger is not None:
-        ttk.Button(
+        btn_log_v2 = ttk.Button(
             inner,
             text="📄 Лог v2",
             style="Header.TButton",
             command=lambda: _open_path_os(logger.log_dir),
             cursor="hand2",
-        ).pack(side="right", padx=(0, 8), pady=8)
+        )
+        btn_log_v2.pack(side="right", padx=(0, 8), pady=8)
+        _tip(btn_log_v2, "Открыть папку со структурированными логами Hybrid v2 (smm.log / события JSONL).")
 
+    btn_dl_mode = None
     if bridge is not None:
         def _dl_mode_label() -> str:
             return "⬇ Gopeed" if bridge.download_mode == "gopeed" else "⬇ Python"
@@ -1944,8 +2026,15 @@ def _build_or_update_header(
 
         btn_dl_mode.configure(command=_toggle_dl_mode)
         btn_dl_mode.pack(side="right", padx=(0, 8), pady=8)
+        _tip(
+            btn_dl_mode,
+            "Способ скачивания после капчи:\n"
+            "• ⬇ Gopeed — перехват в менеджер загрузок Gopeed\n"
+            "• ⬇ Python — прямое скачивание встроенным загрузчиком (16 потоков)",
+        )
 
     dm_c = getattr(app, "_smm_dm_clicker", None)
+    chk_dm = None
     if dm_c is not None:
         cfg = getattr(app, "config", None)
         init_dm = bool(cfg.get("auto_confirm_dm", True)) if isinstance(cfg, dict) else True
@@ -1967,24 +2056,28 @@ def _build_or_update_header(
                     except Exception:
                         pass
 
-        ttk.Checkbutton(
+        chk_dm = ttk.Checkbutton(
             inner,
             text="Авто-клик Gopeed",
             variable=var_dm,
             command=_on_toggle_dm,
             style="Header.TCheckbutton",
             cursor="hand2",
-        ).pack(side="right", padx=(0, 10), pady=8)
+        )
+        chk_dm.pack(side="right", padx=(0, 10), pady=8)
+        _tip(chk_dm, "Автоматически нажимать подтверждение «Скачать / Download» во всплывающем окне Gopeed.")
 
     wd_btn_ref = getattr(app, "_smm_worker_desktop", None)
     if wd_btn_ref is not None:
-        ttk.Button(
+        btn_focus_wd = ttk.Button(
             inner,
             text="🖥 Капчи",
             style="Header.TButton",
             command=lambda: wd_btn_ref.focus_worker_desktop(),
             cursor="hand2",
-        ).pack(side="right", padx=(0, 8), pady=8)
+        )
+        btn_focus_wd.pack(side="right", padx=(0, 8), pady=8)
+        _tip(btn_focus_wd, "Открыть окно браузера с капчами (переключиться на Стол #2 или развернуть воркер).")
 
     ext_lbl = tk.Label(
         inner,
@@ -1996,13 +2089,16 @@ def _build_or_update_header(
         pady=3,
     )
     ext_lbl.pack(side="right", padx=(0, 10), pady=8)
+    _tip(ext_lbl, "Статус фонового воркера Vivaldi и соединения с расширением моста.")
+    _tip(pill_lbl, "Текущее состояние очереди скачивания (● ГОТОВ или ● В РАБОТЕ).")
 
     line = tk.Frame(root, background=p["accent_bright"], height=2)
     line.pack(fill="x", side="top", before=notebook)
 
     refs = {
         "hdr": hdr, "inner": inner, "brand": brand, "sub": sub,
-        "pill": pill_lbl, "btn_theme": btn_theme, "ext_lbl": ext_lbl,
+        "pill": pill_lbl, "btn_theme": btn_theme, "btn_log_v2": btn_log_v2,
+        "btn_dl_mode": btn_dl_mode, "chk_dm": chk_dm, "ext_lbl": ext_lbl,
         "line": line, "busy": False, "txt": "● ГОТОВ", "ext_txt": "",
     }
     setattr(app, "_smm_hdr_refs", refs)

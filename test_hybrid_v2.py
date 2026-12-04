@@ -439,6 +439,7 @@ class TestHybridBridgeV2(unittest.TestCase):
         self.assertEqual(dummy.dl_queue[3]["state"], "queued")
 
     def test_13_skymods_service_ping_and_beta_fallback(self) -> None:
+        from unittest import mock
         import stellaris_mod_manager as smm
         import smm_worker_desktop as wd
 
@@ -460,10 +461,36 @@ class TestHybridBridgeV2(unittest.TestCase):
         }
         self.assertIsNone(smm.choose_skymods_source(probe_all_down, "auto"))
 
-        probe_live = smm.probe_skymods_services(timeout=5.0, use_cache=False)
-        self.assertIn("smods", probe_live)
-        self.assertIn("beta", probe_live)
-        self.assertTrue(probe_live["beta"]["reachable"])
+        # Проверка реального HTTP-пинга на локальном сервере (без зависимости от внешнего интернета)
+        class _ProbeHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+            def do_HEAD(self):
+                self.send_response(200)
+                self.end_headers()
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+        srv_t = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_t.start()
+        try:
+            url_ok = f"http://127.0.0.1:{srv.server_port}/"
+            with mock.patch.object(smm, "_SKYMODS_ENDPOINTS", {
+                "smods": ("stellaris.smods.ru", "http://127.0.0.1:1/"),
+                "beta": ("beta.skymods.io", url_ok),
+            }):
+                probe_live = smm.probe_skymods_services(timeout=2.0, use_cache=False)
+                self.assertIn("smods", probe_live)
+                self.assertIn("beta", probe_live)
+                self.assertTrue(probe_live["beta"]["reachable"])
+                self.assertFalse(probe_live["smods"]["reachable"])
+                self.assertEqual(smm.choose_skymods_source(probe_live, "auto"), "beta")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_14_sequential_downloads_block_new_tabs_until_finished(self) -> None:
         bridge = hybrid.HybridBridgeServer(
@@ -573,6 +600,226 @@ class TestHybridBridgeV2(unittest.TestCase):
             self.assertEqual(bridge.get_job("7006").state, "queued")
         finally:
             bridge.stop()
+
+    def test_18_all_ui_buttons_and_switches_have_tooltips_and_work(self) -> None:
+        import tkinter as tk
+        from unittest import mock
+        import stellaris_mod_manager as smm
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="smm_ui_audit_"))
+        user_dir = temp_dir / "Documents_Stellaris"
+        mod_dir = user_dir / "mod"
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        archives_dir = temp_dir / "archives"
+        archives_dir.mkdir(parents=True, exist_ok=True)
+        downloads_dir = temp_dir / "downloads"
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        cfg_file = temp_dir / "smm_config.json"
+
+        # Два тестовых .mod файла для проверки Вкл/Выкл/Вверх/Вниз/Обновить на вкладке 1
+        for key, title in (("alpha_mod", "Alpha Test Mod"), ("beta_mod", "Beta Test Mod")):
+            (mod_dir / key).mkdir(exist_ok=True)
+            (mod_dir / f"{key}.mod").write_text(
+                f'name="{title}"\nversion="1.0"\nsupported_version="4.*"\npath="mod/{key}"\n',
+                encoding="utf-8",
+            )
+        cfg_file.write_text(
+            json.dumps({
+                "user_dir": str(user_dir),
+                "storage_dir": str(mod_dir),
+                "archives_dir": str(archives_dir),
+                "downloads_dir": str(downloads_dir),
+                "auto_watch": False,
+                "watch_downloads": False,
+                "auto_next_popup": True,
+                "stealth_mode": True,
+                "max_popups": 3,
+                "skymods_source": "auto",
+            }),
+            encoding="utf-8",
+        )
+
+        opened_paths: list[str] = []
+        root = None
+        app = None
+        try:
+            with (
+                mock.patch.object(smm, "CONFIG_PATH", cfg_file),
+                mock.patch.object(hybrid, "_THIS_DIR", temp_dir),
+                mock.patch.object(hybrid, "_open_path_os", side_effect=lambda p: opened_paths.append(str(p))),
+                mock.patch.object(smm.messagebox, "showinfo"),
+                mock.patch.object(smm.messagebox, "showwarning"),
+            ):
+                root = tk.Tk()
+                root.withdraw()
+                app = smm.StellarisModManagerApp(root)
+                app.var_user_dir.set(str(user_dir))
+                app.var_storage_dir.set(str(mod_dir))
+                app.var_archives_dir.set(str(archives_dir))
+                app.var_downloads_dir.set(str(downloads_dir))
+                app.refresh_mods(sync_files=False)
+                root.update_idletasks()
+
+                bridge = getattr(app, "_smm_hybrid_bridge", None)
+                logger_v2 = getattr(app, "_smm_hybrid_logger", None)
+                wd = getattr(app, "_smm_worker_desktop", None)
+                hdr_refs = getattr(app, "_smm_hdr_refs", {})
+                self.assertIsNotNone(bridge)
+                self.assertIsNotNone(logger_v2)
+                wd_patch = mock.patch.object(wd, "ensure_started", return_value=True) if wd is not None else mock.MagicMock()
+                wd_patch.__enter__()
+                try:
+                    # 1. Все кнопки и переключатели имеют осмысленные русские hover-подсказки
+                    self.assertGreaterEqual(len(app._smm_tooltips), 28)
+                    for name, w in app._ui_widgets.items():
+                        if w in app._smm_v1_only_widgets:
+                            continue
+                        self.assertIn(w, app._smm_tooltips, f"Нет подсказки для виджета {name}")
+                        self.assertGreater(len(app._smm_tooltips[w].text.strip()), 12, f"Пустая подсказка у {name}")
+                    for hname in ("btn_theme", "btn_log_v2", "btn_dl_mode", "ext_lbl", "pill"):
+                        hw = hdr_refs.get(hname)
+                        self.assertIsNotNone(hw, f"Нет виджета шапки {hname}")
+                        self.assertIn(hw, app._smm_tooltips, f"Нет подсказки у шапки {hname}")
+
+                    # 2. Мёртвые v1-переключатели скрыты в Hybrid v2 (не вводят пользователя в заблуждение)
+                    for dead_w in app._smm_v1_only_widgets:
+                        self.assertEqual(dead_w.winfo_manager(), "")
+
+                    # 3. Шапка: Тема, Лог v2, Режим скачивания (Gopeed <-> Python), Авто-клик Gopeed
+                    old_theme = app._smm_theme_name
+                    hdr_refs["btn_theme"].invoke()
+                    self.assertNotEqual(app._smm_theme_name, old_theme)
+
+                    old_mode = bridge.download_mode
+                    hdr_refs["btn_dl_mode"].invoke()
+                    self.assertNotEqual(bridge.download_mode, old_mode)
+                    hdr_refs["btn_dl_mode"].invoke()
+                    self.assertEqual(bridge.download_mode, old_mode)
+
+                    hdr_refs["btn_log_v2"].invoke()
+                    self.assertIn(str(logger_v2.log_dir), opened_paths)
+
+                    if hdr_refs.get("chk_dm") is not None and getattr(app, "_smm_dm_clicker", None) is not None:
+                        dm_c = app._smm_dm_clicker
+                        before_dm = bool(dm_c.enabled)
+                        hdr_refs["chk_dm"].invoke()
+                        self.assertEqual(bool(dm_c.enabled), not before_dm)
+                        hdr_refs["chk_dm"].invoke()
+
+                    # 4. Вкладка 1 («Моды и запуск»): Вкл все / Выкл все / Вверх / Вниз / Обновить / Авто-импорт / Downloads
+                    app._ui_widgets["btn_all_on"].invoke()
+                    self.assertTrue(all(m["enabled"] for m in app.mods))
+                    app._ui_widgets["btn_all_off"].invoke()
+                    self.assertTrue(all(not m["enabled"] for m in app.mods))
+                    first_key = app.mods[0]["mod_key"]
+                    app.tree.selection_set("0")
+                    app._ui_widgets["btn_down"].invoke()
+                    self.assertEqual(app.mods[1]["mod_key"], first_key)
+                    app._ui_widgets["btn_up"].invoke()
+                    self.assertEqual(app.mods[0]["mod_key"], first_key)
+
+                    with mock.patch.object(app, "scan_archives_dir") as m_scan_arc:
+                        app._ui_widgets["chk_auto_watch"].invoke()
+                        self.assertTrue(app.var_auto_watch.get())
+                        m_scan_arc.assert_called_once_with(force_notify=False)
+
+                    app._ui_widgets["chk_move_processed"].invoke()
+                    saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    self.assertEqual(bool(saved_cfg.get("move_processed")), bool(app.var_move_processed.get()))
+
+                    with mock.patch.object(app, "scan_downloads_dir") as m_scan_dl:
+                        app._ui_widgets["chk_watch_downloads_1"].invoke()
+                        self.assertTrue(app.var_watch_downloads.get())
+                        m_scan_dl.assert_called_once_with(force_notify=False)
+                        self.assertIn("Downloads-монитор: ВКЛ", app.var_status.get())
+
+                    # 5. Вкладка 2 и 3: Источник, Окошек сразу, Авто-открытие, След. пачка, Пропустить, Очистить, Лог, Второй рабочий стол
+                    app.dl_queue = [{
+                        "id": "999001",
+                        "name": "UI Switch Test Mod",
+                        "state": "queued",
+                        "status": "В очереди",
+                        "url": "https://stellaris.smods.ru/?s=999001&app=281990",
+                        "source": "stellaris.smods.ru",
+                        "hwnd": None,
+                        "slot": None,
+                    }]
+                    bridge.enqueue("999001", "UI Switch Test Mod", app.dl_queue[0]["url"])
+                    app._redraw_dl_tree()
+
+                    app.var_skymods_source.set("beta")
+                    app._ui_widgets["src_combo"].event_generate("<<ComboboxSelected>>")
+                    root.update()
+                    self.assertEqual(app.dl_queue[0]["source"], "beta.skymods.io")
+                    self.assertEqual(bridge.get_job("999001").smods_url, "https://beta.skymods.io/stellaris?q=999001")
+
+                    app.var_max_popups.set(7)
+                    app._on_max_popups_changed()
+                    self.assertEqual(bridge.max_tabs, 7)
+
+                    # Отключаем «Авто-открывать следующие окошки» -> забрать задачу без «След. пачка» нельзя
+                    self.assertTrue(bridge.auto_next_enabled)
+                    app._ui_widgets["chk_auto_next_popup"].invoke()
+                    self.assertFalse(app.var_auto_next_popup.get())
+                    self.assertFalse(bridge.auto_next_enabled)
+                    self.assertIsNone(bridge.claim_next_job("ext"))
+
+                    # Нажимаем «След. пачка» -> разрешение открывается и задача забирается
+                    app._ui_widgets["btn_next_tab3"].invoke()
+                    claimed = bridge.claim_next_job("ext")
+                    self.assertIsNotNone(claimed)
+                    self.assertEqual(claimed.mod_id, "999001")
+
+                    # Переключатель «Второй рабочий стол» меняет allow_isolation на лету
+                    if wd is not None:
+                        before_iso = bool(wd.allow_isolation)
+                        app._ui_widgets["chk_stealth_mode"].invoke()
+                        self.assertEqual(bool(wd.allow_isolation), not before_iso)
+
+                    # Кнопка «📄 Лог» на вкладке «Мост» реально открывает Hybrid v2 log (не старый smm_debug.log)
+                    opened_paths.clear()
+                    app._ui_widgets["btn_open_log"].invoke()
+                    self.assertEqual(opened_paths, [str(logger_v2.text_log_path)])
+
+                    # Кнопка «Пропустить выбранный» реально отменяет задачу в HybridBridgeServer
+                    app.dl_tree.selection_set("0")
+                    app._ui_widgets["btn_skip_q"].invoke()
+                    self.assertEqual(bridge.get_job("999001").state, "cancelled")
+                    self.assertEqual(app.dl_queue[0]["state"], "skipped")
+
+                    # Кнопка «✕ Закрыть все» на вкладке Мост и «Очистить очередь» реально чистят мост
+                    bridge.enqueue("999002", "Another Mod", "https://example.test/2")
+                    app.dl_queue.append({
+                        "id": "999002",
+                        "name": "Another Mod",
+                        "state": "resolving",
+                        "status": "Поиск",
+                        "url": "https://example.test/2",
+                        "source": "example",
+                        "hwnd": None,
+                        "slot": None,
+                    })
+                    bridge.claim_next_job("ext")
+                    app._ui_widgets["btn_close_all"].invoke()
+                    self.assertEqual(bridge.get_job("999002").state, "cancelled")
+
+                    app._ui_widgets["btn_clear_q"].invoke()
+                    self.assertEqual(bridge.snapshot(), [])
+                    self.assertEqual(app.dl_queue, [])
+                finally:
+                    wd_patch.__exit__(None, None, None)
+                    if app is not None and hasattr(app, "_on_app_close"):
+                        try:
+                            app._on_app_close()
+                        except Exception:
+                            pass
+                    elif root is not None:
+                        try:
+                            root.destroy()
+                        except Exception:
+                            pass
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

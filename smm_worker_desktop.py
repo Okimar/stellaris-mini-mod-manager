@@ -920,6 +920,7 @@ class IsolatedWorkerDesktop:
         prefer_virtual_desktop: bool = True,
         transfer_extensions: bool = True,
         downloads_dir_fn: Any = None,
+        allow_isolation: bool = True,
     ) -> None:
         self.base_dir = Path(base_dir)
         self.browser_exe_fn = browser_exe_fn
@@ -929,6 +930,7 @@ class IsolatedWorkerDesktop:
         self.logger = logger
         self.prefer_virtual_desktop = bool(prefer_virtual_desktop)
         self.transfer_extensions = bool(transfer_extensions)
+        self.allow_isolation = bool(allow_isolation)
 
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
@@ -1390,84 +1392,6 @@ class IsolatedWorkerDesktop:
         )
         return True
 
-    def focus_worker_desktop(self) -> bool:
-        """Переключает пользователя на Стол #2 (или разворачивает окно воркера) для ручного прохождения капчи."""
-        if os.name != "nt":
-            return False
-        if self._mode == "virtual_desktop" and self._vd_guid:
-            try:
-                import comtypes  # type: ignore
-                comtypes.CoInitialize()
-            except Exception:
-                pass
-            try:
-                from pyvda import get_virtual_desktops  # type: ignore
-                for d in get_virtual_desktops():
-                    if str(d.id).strip().lower() == self._vd_guid.strip().lower():
-                        d.go()
-                        return True
-            except Exception:
-                pass
-        if self._proc is not None and self._proc.poll() is None:
-            hwnds = self._find_pid_top_windows(self._proc.pid)
-            if not hwnds and hasattr(self, "_find_pid_any_windows"):
-                hwnds = self._find_pid_any_windows(self._proc.pid)
-            if hwnds:
-                u32 = ctypes.windll.user32
-                h = hwnds[0]
-                u32.ShowWindow(h, 9)  # SW_RESTORE
-                u32.SetWindowPos(h, 0, 80, 60, 1160, 760, 0x0004)
-                u32.SetForegroundWindow(h)
-                return True
-        return False
-
-    def _find_pid_any_windows(self, target_pid: int) -> list[int]:
-        import ctypes.wintypes as wt
-        u32 = ctypes.windll.user32
-        found: list[int] = []
-        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, ctypes.c_void_p)
-        def cb(hwnd: int, _lp: int) -> bool:
-            pid = wt.DWORD(0)
-            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if int(pid.value) == target_pid:
-                buf = ctypes.create_unicode_buffer(64)
-                u32.GetClassNameW(hwnd, buf, 64)
-                if buf.value in ("Chrome_WidgetWin_1", "MozillaWindowClass"):
-                    found.append(int(hwnd))
-            return True
-        u32.EnumWindows(enum_proc(cb), 0)
-        return found
-
-    def _start_minimized_manual_fallback(self, browser_exe: str, extra_exts: list[Path]) -> bool:
-        """Запускает свёрнутое окно воркера (SW_SHOWMINNOACTIVE), если pyvda недоступен — чтобы пользователь мог открыть его для капчи."""
-        if os.name != "nt":
-            return False
-        cmd = build_worker_browser_cmd(
-            browser_exe,
-            self.profile_dir,
-            self.ext_dir,
-            disable_gpu=False,
-            extra_ext_dirs=extra_exts,
-            window_pos=(80, 60),
-        )
-        si = subprocess.STARTUPINFO()
-        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
-        job = WinJobObject()
-        try:
-            proc = subprocess.Popen(cmd, startupinfo=si)
-            job.assign_popen(proc)
-            self._save_worker_pid(proc.pid)
-        except Exception as exc:
-            job.close()
-            self._log("minimized_worker_spawn_failed", level="ERROR", error=str(exc))
-            return False
-        self._proc = proc
-        self._job = job
-        self._mode = "minimized_manual"
-        self._log("worker_ready_minimized_manual", pid=proc.pid, extra_exts=len(extra_exts))
-        return True
-
     def _start_on_win32_hidden_desktop(self, browser_exe: str, extra_exts: list[Path]) -> bool:
         if os.name != "nt":
             return False
@@ -1570,6 +1494,84 @@ class IsolatedWorkerDesktop:
         self._log("worker_ready_on_win32_desktop", pid=proc.pid, hwnd=desk_hwnd, desktop=desk_name, extra_exts=len(extra_exts))
         return True
 
+    def focus_worker_desktop(self) -> bool:
+        """Переключает пользователя на Стол #2 (или разворачивает окно воркера)."""
+        if os.name != "nt":
+            return False
+        if self._mode == "virtual_desktop" and self._vd_guid:
+            try:
+                import comtypes  # type: ignore
+                comtypes.CoInitialize()
+            except Exception:
+                pass
+            try:
+                from pyvda import get_virtual_desktops  # type: ignore
+                for d in get_virtual_desktops():
+                    if str(d.id).strip().lower() == self._vd_guid.strip().lower():
+                        d.go()
+                        return True
+            except Exception:
+                pass
+        if self._proc is not None and self._proc.poll() is None:
+            hwnds = self._find_pid_top_windows(self._proc.pid)
+            if not hwnds:
+                hwnds = self._find_pid_any_windows(self._proc.pid)
+            if hwnds:
+                u32 = ctypes.windll.user32
+                h = hwnds[0]
+                u32.ShowWindow(h, 9)  # SW_RESTORE
+                u32.SetWindowPos(h, 0, 80, 60, 1160, 760, 0x0004)
+                u32.SetForegroundWindow(h)
+                return True
+        return False
+
+    def _find_pid_any_windows(self, target_pid: int) -> list[int]:
+        import ctypes.wintypes as wt
+        u32 = ctypes.windll.user32
+        found: list[int] = []
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, ctypes.c_void_p)
+        def cb(hwnd: int, _lp: int) -> bool:
+            pid = wt.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) == target_pid:
+                buf = ctypes.create_unicode_buffer(64)
+                u32.GetClassNameW(hwnd, buf, 64)
+                if buf.value in ("Chrome_WidgetWin_1", "MozillaWindowClass"):
+                    found.append(int(hwnd))
+            return True
+        u32.EnumWindows(enum_proc(cb), 0)
+        return found
+
+    def _start_minimized_manual_fallback(self, browser_exe: str, extra_exts: list[Path]) -> bool:
+        """Запускает свёрнутое окно воркера (SW_SHOWMINNOACTIVE) без изоляции рабочего стола."""
+        if os.name != "nt":
+            return False
+        cmd = build_worker_browser_cmd(
+            browser_exe,
+            self.profile_dir,
+            self.ext_dir,
+            disable_gpu=False,
+            extra_ext_dirs=extra_exts,
+            window_pos=(80, 60),
+        )
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+        job = WinJobObject()
+        try:
+            proc = subprocess.Popen(cmd, startupinfo=si)
+            job.assign_popen(proc)
+            self._save_worker_pid(proc.pid)
+        except Exception as exc:
+            job.close()
+            self._log("minimized_worker_spawn_failed", level="ERROR", error=str(exc))
+            return False
+        self._proc = proc
+        self._job = job
+        self._mode = "minimized_manual"
+        self._log("worker_ready_minimized_manual", pid=proc.pid, extra_exts=len(extra_exts))
+        return True
+
     def ensure_started(self) -> bool:
         with self._lock:
             if self.is_running:
@@ -1585,6 +1587,8 @@ class IsolatedWorkerDesktop:
                 return False
 
             extra_exts = self._prepare_profile_and_exts()
+            if not self.allow_isolation:
+                return self._start_minimized_manual_fallback(browser_exe, extra_exts)
             if self.prefer_virtual_desktop:
                 if self._start_on_virtual_desktop(browser_exe, extra_exts):
                     return True

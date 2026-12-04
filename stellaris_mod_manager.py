@@ -1768,6 +1768,105 @@ def resolve_mods_order_and_states(
     return found_mods
 
 
+class HoverToolTip:
+    """Всплывающая подсказка при наведении мыши на любой элемент интерфейса."""
+
+    def __init__(self, widget: tk.Widget, text: str, delay_ms: int = 320) -> None:
+        self.widget = widget
+        self.text = text
+        self.delay_ms = delay_ms
+        self._after_id: str | None = None
+        self._tip_win: tk.Toplevel | None = None
+        widget.bind("<Enter>", self._on_enter, add="+")
+        widget.bind("<Leave>", self._on_leave, add="+")
+        widget.bind("<ButtonPress>", self._on_leave, add="+")
+        widget.bind("<Destroy>", self._on_destroy, add="+")
+
+    def _on_enter(self, _event=None) -> None:
+        self._cancel()
+        if not self.text:
+            return
+        try:
+            self._after_id = self.widget.after(self.delay_ms, self.show)
+        except Exception:
+            self._after_id = None
+
+    def _on_leave(self, _event=None) -> None:
+        self._cancel()
+        self.hide()
+
+    def _on_destroy(self, _event=None) -> None:
+        self._cancel()
+        self.hide()
+
+    def _cancel(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def show(self) -> None:
+        self._after_id = None
+        if self._tip_win is not None or not self.text:
+            return
+        try:
+            if not self.widget.winfo_exists() or not self.widget.winfo_ismapped():
+                return
+            x = self.widget.winfo_rootx() + min(24, max(8, self.widget.winfo_width() // 3))
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            sw = self.widget.winfo_screenwidth()
+            sh = self.widget.winfo_screenheight()
+            tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            try:
+                tw.wm_attributes("-topmost", True)
+            except Exception:
+                pass
+            lbl = tk.Label(
+                tw,
+                text=self.text,
+                justify="left",
+                wraplength=360,
+                background="#182223",
+                foreground="#eef5f0",
+                relief="solid",
+                borderwidth=1,
+                padx=10,
+                pady=6,
+                font=("Segoe UI", 9),
+            )
+            lbl.pack()
+            tw.update_idletasks()
+            w_req = tw.winfo_reqwidth()
+            h_req = tw.winfo_reqheight()
+            if x + w_req > sw - 12:
+                x = max(8, sw - w_req - 12)
+            if y + h_req > sh - 12:
+                y = max(8, self.widget.winfo_rooty() - h_req - 6)
+            tw.wm_geometry(f"+{x}+{y}")
+            self._tip_win = tw
+        except Exception:
+            self.hide()
+
+    def hide(self) -> None:
+        tw = self._tip_win
+        self._tip_win = None
+        if tw is not None:
+            try:
+                tw.destroy()
+            except Exception:
+                pass
+
+
+def attach_tooltip(widget: tk.Widget, text: str, registry: dict | None = None) -> HoverToolTip:
+    tip = HoverToolTip(widget, text)
+    if isinstance(registry, dict):
+        registry[widget] = tip
+    return tip
+
+
 class StellarisModManagerApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -1802,6 +1901,10 @@ class StellarisModManagerApp:
         self._app_closing: bool = False
         self._docked_cards: dict[str, dict] = {}
         self._auto_switched_this_run: bool = False
+        self._smm_tooltips: dict[object, HoverToolTip] = {}
+        self._smm_v1_only_widgets: list[object] = []
+        self._ui_widgets: dict[str, object] = {}
+        self._smm_attach_tooltip = lambda w, txt: attach_tooltip(w, txt, self._smm_tooltips)
 
         self._drag_iid: str | None = None
         self._drag_y: int = 0
@@ -1953,14 +2056,14 @@ class StellarisModManagerApp:
         bottom.pack(side="bottom", fill="x", padx=8, pady=(2, 8))
 
         ttk.Label(bottom, textvariable=self.var_status).pack(side="left", fill="x", expand=True)
-        ttk.Button(
+        btn_apply = ttk.Button(
             bottom,
             text="Применить (dlc_load.json)",
             command=lambda: self.persist_mod_state(write_dlc=True, silent=False),
-        ).pack(side="right", padx=(6, 0))
-        ttk.Button(bottom, text="▶ Запустить Stellaris", command=self.launch_game).pack(
-            side="right", padx=6
         )
+        btn_apply.pack(side="right", padx=(6, 0))
+        btn_launch = ttk.Button(bottom, text="▶ Запустить Stellaris", command=self.launch_game)
+        btn_launch.pack(side="right", padx=6)
 
         prog_frame = ttk.Frame(self.root)
         prog_frame.pack(side="bottom", fill="x", padx=8, pady=(2, 2))
@@ -1970,6 +2073,20 @@ class StellarisModManagerApp:
             prog_frame, text="Отмена", width=9, command=self._cancel_batch, state="disabled"
         )
         self.btn_cancel.pack(side="right", padx=(6, 0))
+
+        self._ui_widgets.update({"btn_apply": btn_apply, "btn_launch": btn_launch, "btn_cancel": self.btn_cancel})
+        self._smm_attach_tooltip(
+            btn_apply,
+            "Записать текущий порядок загрузки и включённые моды в dlc_load.json (чтобы лаунчер/игра видели изменения).",
+        )
+        self._smm_attach_tooltip(
+            btn_launch,
+            "Сохранить порядок модов в dlc_load.json и сразу запустить stellaris.exe с указанными параметрами.",
+        )
+        self._smm_attach_tooltip(
+            self.btn_cancel,
+            "Остановить текущую пакетную распаковку или переименование после завершения текущего архива.",
+        )
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(side="top", fill="both", expand=True, padx=6, pady=(6, 2))
@@ -1994,68 +2111,119 @@ class StellarisModManagerApp:
         paths_frame.columnconfigure(1, weight=1)
 
         rows = [
-            ("stellaris.exe:", self.var_game_exe, "Обзор...", self._browse_game_exe),
-            ("Параметры запуска:", self.var_launch_args, "Очистить", self._clear_launch_args),
-            ("Папка Stellaris (Documents):", self.var_user_dir, "Обзор...", self._browse_user_dir),
-            ("Папка файлов модов (пусто = mod):", self.var_storage_dir, "Обзор...", self._browse_storage_dir),
-            ("Папка с архивами (авто-импорт):", self.var_archives_dir, "Обзор...", self._browse_archives_dir),
+            ("stellaris.exe:", self.var_game_exe, "Обзор...", self._browse_game_exe,
+             "Выбрать исполняемый файл stellaris.exe для кнопки запуска и определения версии игры."),
+            ("Параметры запуска:", self.var_launch_args, "Очистить", self._clear_launch_args,
+             "Очистить поле аргументов запуска Stellaris (например, -dx11, -opengl и т.п.)."),
+            ("Папка Stellaris (Documents):", self.var_user_dir, "Обзор...", self._browse_user_dir,
+             "Выбрать папку Stellaris в Документах (где лежат .mod файлы и dlc_load.json)."),
+            ("Папка файлов модов (пусто = mod):", self.var_storage_dir, "Обзор...", self._browse_storage_dir,
+             "Выбрать папку для распакованных файлов модов (по умолчанию Documents/Paradox Interactive/Stellaris/mod)."),
+            ("Папка с архивами (авто-импорт):", self.var_archives_dir, "Обзор...", self._browse_archives_dir,
+             "Выбрать папку, из которой менеджер будет подхватывать скачанные .zip/.rar/.7z архивы модов."),
         ]
-        for idx, (label, var, btn_text, cmd) in enumerate(rows):
+        for idx, (label, var, btn_text, cmd, tip_txt) in enumerate(rows):
             ttk.Label(paths_frame, text=label).grid(row=idx, column=0, sticky="w", **pad)
             entry = ttk.Entry(paths_frame, textvariable=var)
             entry.grid(row=idx, column=1, sticky="ew", **pad)
             entry.bind("<FocusOut>", lambda _e: self._on_paths_changed())
             entry.bind("<Return>", lambda _e: self._on_paths_changed())
-            ttk.Button(paths_frame, text=btn_text, width=10, command=cmd).grid(
-                row=idx, column=2, **pad
-            )
+            rb = ttk.Button(paths_frame, text=btn_text, width=10, command=cmd)
+            rb.grid(row=idx, column=2, **pad)
+            self._smm_attach_tooltip(rb, tip_txt)
 
         opts_row = ttk.Frame(paths_frame)
         opts_row.grid(row=len(rows), column=0, columnspan=3, sticky="ew", padx=6, pady=(2, 6))
-        ttk.Checkbutton(
+        chk_auto_watch = ttk.Checkbutton(
             opts_row,
             text="Авто-импорт из папки архивов",
             variable=self.var_auto_watch,
-            command=self.save_config,
-        ).pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(
+            command=self._on_toggle_auto_watch,
+        )
+        chk_auto_watch.pack(side="left", padx=(0, 14))
+        self._smm_attach_tooltip(
+            chk_auto_watch,
+            "Каждые 2 секунды автоматически проверять «Папку с архивами» и устанавливать новые .zip/.rar/.7z моды.",
+        )
+        chk_move_proc = ttk.Checkbutton(
             opts_row,
             text="Перемещать архивы в _installed",
             variable=self.var_move_processed,
             command=self.save_config,
-        ).pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(
+        )
+        chk_move_proc.pack(side="left", padx=(0, 14))
+        self._smm_attach_tooltip(
+            chk_move_proc,
+            "После успешного авто-импорта из папки архивов переносить обработанный архив в подпапку _installed, чтобы он не ставился повторно.",
+        )
+        chk_watch_dl_1 = ttk.Checkbutton(
             opts_row,
             text="Ловить новые моды из Downloads (Gopeed)",
             variable=self.var_watch_downloads,
-            command=self.save_config,
-        ).pack(side="left")
+            command=self._on_toggle_watch_downloads,
+        )
+        chk_watch_dl_1.pack(side="left")
+        self._smm_attach_tooltip(
+            chk_watch_dl_1,
+            "Следить за папкой загрузок Gopeed (Downloads) и автоматически распаковывать скачавшиеся архивы модов, у которых внутри есть descriptor.mod.",
+        )
 
         bar = ttk.Frame(self.tab_mods)
         bar.pack(fill="x", padx=6, pady=4)
 
-        ttk.Button(bar, text="+ Установить архивы...", command=self.install_selected_archives).pack(
-            side="left", padx=(0, 3)
-        )
-        ttk.Button(bar, text="+ Папка архивов...", command=self.install_folder_archives).pack(
-            side="left", padx=2
-        )
-        ttk.Button(
-            bar, text="Сканировать", command=lambda: self.scan_archives_dir(force_notify=True)
-        ).pack(side="left", padx=2)
-        ttk.Button(
-            bar, text="Имена и пути ↻", command=self.rename_all_installed_mods
-        ).pack(side="left", padx=2)
-        ttk.Button(bar, text="Обновить", command=self.refresh_mods).pack(side="left", padx=2)
+        btn_inst_arc = ttk.Button(bar, text="+ Установить архивы...", command=lambda: self.install_selected_archives())
+        btn_inst_arc.pack(side="left", padx=(0, 3))
+        btn_inst_dir = ttk.Button(bar, text="+ Папка архивов...", command=lambda: self.install_folder_archives())
+        btn_inst_dir.pack(side="left", padx=2)
+        btn_scan_arc = ttk.Button(bar, text="Сканировать", command=lambda: self.scan_archives_dir(force_notify=True))
+        btn_scan_arc.pack(side="left", padx=2)
+        btn_rename_all = ttk.Button(bar, text="Имена и пути ↻", command=lambda: self.rename_all_installed_mods())
+        btn_rename_all.pack(side="left", padx=2)
+        btn_refresh = ttk.Button(bar, text="Обновить", command=lambda: self.refresh_mods())
+        btn_refresh.pack(side="left", padx=2)
 
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=6)
 
-        ttk.Button(bar, text="Вкл/Выкл", command=self.toggle_selected).pack(side="left", padx=2)
-        ttk.Button(bar, text="Вкл все", command=lambda: self.set_all_enabled(True)).pack(side="left", padx=2)
-        ttk.Button(bar, text="Выкл все", command=lambda: self.set_all_enabled(False)).pack(side="left", padx=2)
-        ttk.Button(bar, text="▲", width=3, command=lambda: self.move_selected(-1)).pack(side="left", padx=2)
-        ttk.Button(bar, text="▼", width=3, command=lambda: self.move_selected(1)).pack(side="left", padx=2)
-        ttk.Button(bar, text="Удалить", command=self.delete_selected).pack(side="left", padx=(6, 2))
+        btn_toggle = ttk.Button(bar, text="Вкл/Выкл", command=lambda: self.toggle_selected())
+        btn_toggle.pack(side="left", padx=2)
+        btn_all_on = ttk.Button(bar, text="Вкл все", command=lambda: self.set_all_enabled(True))
+        btn_all_on.pack(side="left", padx=2)
+        btn_all_off = ttk.Button(bar, text="Выкл все", command=lambda: self.set_all_enabled(False))
+        btn_all_off.pack(side="left", padx=2)
+        btn_up = ttk.Button(bar, text="▲", width=3, command=lambda: self.move_selected(-1))
+        btn_up.pack(side="left", padx=2)
+        btn_down = ttk.Button(bar, text="▼", width=3, command=lambda: self.move_selected(1))
+        btn_down.pack(side="left", padx=2)
+        btn_del = ttk.Button(bar, text="Удалить", command=lambda: self.delete_selected())
+        btn_del.pack(side="left", padx=(6, 2))
+
+        self._ui_widgets.update({
+            "chk_auto_watch": chk_auto_watch,
+            "chk_move_processed": chk_move_proc,
+            "chk_watch_downloads_1": chk_watch_dl_1,
+            "btn_install_archives": btn_inst_arc,
+            "btn_install_folder": btn_inst_dir,
+            "btn_scan_archives": btn_scan_arc,
+            "btn_rename_all": btn_rename_all,
+            "btn_refresh": btn_refresh,
+            "btn_toggle": btn_toggle,
+            "btn_all_on": btn_all_on,
+            "btn_all_off": btn_all_off,
+            "btn_up": btn_up,
+            "btn_down": btn_down,
+            "btn_delete": btn_del,
+        })
+        self._smm_attach_tooltip(btn_inst_arc, "Выбрать один или несколько .zip/.rar/.7z архивов вручную и сразу установить их в Stellaris.")
+        self._smm_attach_tooltip(btn_inst_dir, "Выбрать любую папку на диске и разом установить все архивы модов (.zip/.rar/.7z) из неё.")
+        self._smm_attach_tooltip(btn_scan_arc, "Немедленно просканировать «Папку с архивами» и установить все новые архивы, даже если авто-импорт выключен.")
+        self._smm_attach_tooltip(btn_rename_all, "Привести имена .mod-файлов, папок и поля path= внутри .mod к единому латинскому формату без спецсимволов.")
+        self._smm_attach_tooltip(btn_refresh, "Заново прочитать .mod файлы из папки Stellaris/mod и dlc_load.json, обновив таблицу.")
+        self._smm_attach_tooltip(btn_toggle, "Включить или выключить выделенные в таблице моды (также работает по двойному клику / Пробелу).")
+        self._smm_attach_tooltip(btn_all_on, "Включить все моды в списке и сохранить состояние в dlc_load.json.")
+        self._smm_attach_tooltip(btn_all_off, "Выключить все моды в списке и сохранить состояние в dlc_load.json.")
+        self._smm_attach_tooltip(btn_up, "Поднять выделенные моды выше в порядке загрузки (моды ниже перезаписывают конфликтующие файлы верхних).")
+        self._smm_attach_tooltip(btn_down, "Опустить выделенные моды ниже в порядке загрузки.")
+        self._smm_attach_tooltip(btn_del, "Полностью удалить выделенные моды (.mod файл и их папку с данными) с диска.")
 
         sel_info = ttk.Frame(self.tab_mods)
         sel_info.pack(side="bottom", fill="x", padx=8, pady=(0, 4))
@@ -2161,31 +2329,54 @@ class StellarisModManagerApp:
         ttk.Label(top, textvariable=self.var_captcha_board_info, foreground="#1e3a8a").pack(
             side="left", padx=(0, 12)
         )
-        ttk.Checkbutton(
+        chk_dock = ttk.Checkbutton(
             top,
             text="Встраивать",
             variable=self.var_dock_captchas,
             command=self._on_toggle_dock_captchas,
-        ).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(
+        )
+        chk_dock.pack(side="left", padx=(0, 10))
+        chk_auto_sw = ttk.Checkbutton(
             top,
             text="Автопереход",
             variable=self.var_auto_switch_captchas,
             command=self.save_config,
-        ).pack(side="left", padx=(0, 10))
-        ttk.Button(top, text="📄 Лог", width=7, command=self._open_log_file).pack(
-            side="left", padx=(0, 6)
         )
+        chk_auto_sw.pack(side="left", padx=(0, 10))
+        chk_auto_clk = ttk.Checkbutton(
+            top,
+            text="Резерв: мышка",
+            variable=self.var_auto_click,
+            command=self.save_config,
+        )
+        chk_auto_clk.pack(side="left", padx=(0, 10))
+        btn_log_v1 = ttk.Button(top, text="📄 Лог", width=7, command=lambda: self._open_log_file())
+        btn_log_v1.pack(side="left", padx=(0, 6))
 
-        ttk.Button(top, text="✕ Закрыть все", command=self._close_all_captcha_windows).pack(
-            side="right", padx=(4, 0)
-        )
-        ttk.Button(top, text="След. пачка", command=self.open_next_captcha_batch).pack(
-            side="right", padx=4
-        )
-        ttk.Button(top, text="↻ Сетка", command=self._relayout_captcha_board).pack(
-            side="right", padx=4
-        )
+        btn_close_all = ttk.Button(top, text="✕ Закрыть все", command=lambda: self._close_all_captcha_windows())
+        btn_close_all.pack(side="right", padx=(4, 0))
+        btn_next_tab3 = ttk.Button(top, text="След. пачка", command=lambda: self.open_next_captcha_batch())
+        btn_next_tab3.pack(side="right", padx=4)
+        btn_grid = ttk.Button(top, text="↻ Сетка", command=lambda: self._relayout_captcha_board())
+        btn_grid.pack(side="right", padx=4)
+
+        self._smm_v1_only_widgets.extend([chk_dock, chk_auto_sw, chk_auto_clk, btn_grid])
+        self._ui_widgets.update({
+            "btn_open_log": btn_log_v1,
+            "btn_close_all": btn_close_all,
+            "btn_next_tab3": btn_next_tab3,
+            "chk_dock_captchas": chk_dock,
+            "chk_auto_switch_captchas": chk_auto_sw,
+            "chk_auto_click": chk_auto_clk,
+            "btn_relayout_grid": btn_grid,
+        })
+        self._smm_attach_tooltip(btn_log_v1, "Открыть текущий текстовый журнал работы моста и загрузок (smm.log).")
+        self._smm_attach_tooltip(btn_next_tab3, "Принудительно открыть следующую пачку вкладок модов (по настройке «Окошек капчи сразу»).")
+        self._smm_attach_tooltip(btn_close_all, "Отменить все активные и ожидающие задачи в мосте и закрыть фоновый браузер/2-й рабочий стол.")
+        self._smm_attach_tooltip(chk_dock, "Встраивать всплывающие окна браузера внутрь вкладки (только классический режим).")
+        self._smm_attach_tooltip(chk_auto_sw, "Автоматически переключаться на вкладку капчи при старте.")
+        self._smm_attach_tooltip(chk_auto_clk, "Резервный автоклик мышкой (только классический режим).")
+        self._smm_attach_tooltip(btn_grid, "Перестроить сетку встроенных окон браузера.")
 
         board_wrap = ttk.Frame(self.tab_captchas)
         board_wrap.pack(fill="both", expand=True, padx=6, pady=(0, 6))
@@ -2535,7 +2726,14 @@ class StellarisModManagerApp:
             width=10,
         )
         src_combo.pack(side="left", padx=(0, 12))
-        src_combo.bind("<<ComboboxSelected>>", lambda _e: self.save_config())
+        src_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_source_pref_changed())
+        self._smm_attach_tooltip(
+            src_combo,
+            "Откуда качать моды:\n"
+            "• auto — сначала пингует оба зеркала и сам выбирает доступное\n"
+            "• smods — принудительно stellaris.smods.ru\n"
+            "• beta — принудительно beta.skymods.io (зеркало без блокировок у части провайдеров)",
+        )
 
         ttk.Label(opts1, text="Окошек капчи сразу:").pack(side="left", padx=(0, 4))
         sp = ttk.Spinbox(
@@ -2544,51 +2742,89 @@ class StellarisModManagerApp:
             to=20,
             width=4,
             textvariable=self.var_max_popups,
-            command=self.save_config,
+            command=self._on_max_popups_changed,
         )
         sp.pack(side="left", padx=(0, 14))
+        sp.bind("<FocusOut>", lambda _e: self._on_max_popups_changed())
+        sp.bind("<Return>", lambda _e: self._on_max_popups_changed())
+        self._smm_attach_tooltip(
+            sp,
+            "Сколько максимум вкладок со страницами модов/капчами воркер держит открытыми одновременно (1–20). Меняется на лету!",
+        )
 
-        ttk.Checkbutton(
+        chk_skip_inst = ttk.Checkbutton(
             opts1,
             text="Пропускать уже установленные",
             variable=self.var_skip_installed,
             command=self.save_config,
-        ).pack(side="left", padx=(0, 12))
+        )
+        chk_skip_inst.pack(side="left", padx=(0, 12))
+        self._smm_attach_tooltip(
+            chk_skip_inst,
+            "При добавлении коллекции из Steam автоматически пропускать моды, чей Steam Workshop ID уже есть в папке mod.",
+        )
 
-        ttk.Checkbutton(
+        chk_move_dl = ttk.Checkbutton(
             opts1,
             text="Перемещать скачанный архив из Downloads в _installed",
             variable=self.var_move_downloads,
             command=self.save_config,
-        ).pack(side="left")
+        )
+        chk_move_dl.pack(side="left")
+        self._smm_attach_tooltip(
+            chk_move_dl,
+            "После успешной распаковки и установки мода перенести его .zip/.rar/.7z из папки Downloads в подпапку _installed.",
+        )
 
         opts2 = ttk.Frame(cfg_frame)
         opts2.grid(row=3, column=0, columnspan=3, sticky="ew", padx=6, pady=(0, 4))
 
-        ttk.Checkbutton(
+        chk_watch_dl_2 = ttk.Checkbutton(
             opts2,
             text="Авто-подхват новых архивов из Downloads (только свежие + проверка .mod)",
             variable=self.var_watch_downloads,
-            command=self.save_config,
-        ).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(
+            command=self._on_toggle_watch_downloads,
+        )
+        chk_watch_dl_2.pack(side="left", padx=(0, 12))
+        self._smm_attach_tooltip(
+            chk_watch_dl_2,
+            "Автоматически находить новые архивы в папке загрузок Gopeed (Downloads), проверять что внутри есть .mod и сразу устанавливать в игру.",
+        )
+
+        chk_auto_next = ttk.Checkbutton(
             opts2,
             text="Авто-открывать следующие окошки",
             variable=self.var_auto_next_popup,
-            command=self.save_config,
-        ).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(
+            command=self._on_toggle_auto_next,
+        )
+        chk_auto_next.pack(side="left", padx=(0, 12))
+        self._smm_attach_tooltip(
+            chk_auto_next,
+            "ВКЛ: воркер сам открывает следующий мод из очереди сразу по мере скачивания/установки.\n"
+            "ВЫКЛ: открывает только одну пачку при нажатии «След. пачка», а дальше ждёт твоего клика.",
+        )
+
+        chk_auto_close = ttk.Checkbutton(
             opts2,
             text="Закрывать после установки",
             variable=self.var_auto_close_popup,
             command=self.save_config,
-        ).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(
+        )
+        chk_auto_close.pack(side="left", padx=(0, 12))
+        self._smm_v1_only_widgets.append(chk_auto_close)
+
+        chk_stealth = ttk.Checkbutton(
             opts2,
             text="Скрытый режим (только мини-капча)",
             variable=self.var_stealth_mode,
-            command=self.save_config,
-        ).pack(side="left")
+            command=self._on_toggle_stealth_mode,
+        )
+        chk_stealth.pack(side="left")
+        self._smm_attach_tooltip(
+            chk_stealth,
+            "ВКЛ: отдельный браузер-воркер живёт на изолированном 2-м рабочем столе (не перехватывает твой фокус; капчу открывай кнопкой «🖥 Капчи» если нужно).\n"
+            "ВЫКЛ: воркер запускается в отдельном свёрнутом окне на твоём обычном рабочем столе.",
+        )
 
         input_frame = ttk.LabelFrame(
             self.tab_download,
@@ -2602,38 +2838,69 @@ class StellarisModManagerApp:
         btn_row = ttk.Frame(input_frame)
         btn_row.pack(fill="x", padx=6, pady=(0, 6))
 
-        ttk.Button(btn_row, text="Вставить", command=self._paste_to_links).pack(side="left", padx=(0, 6))
+        btn_paste = ttk.Button(btn_row, text="Вставить", command=lambda: self._paste_to_links())
+        btn_paste.pack(side="left", padx=(0, 6))
         self.btn_parse_links = ttk.Button(
             btn_row,
             text="▶ Разобрать ссылки и открыть капчи",
             command=lambda: self.add_steam_links(auto_start=True),
         )
         self.btn_parse_links.pack(side="left", padx=(0, 6))
-        ttk.Button(
+        btn_enqueue_only = ttk.Button(
             btn_row,
             text="+ Только добавить в очередь",
             command=lambda: self.add_steam_links(auto_start=False),
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
+        )
+        btn_enqueue_only.pack(side="left", padx=(0, 6))
+        btn_next_dl = ttk.Button(
             btn_row,
             text="Открыть след. пачку окон",
-            command=self.open_next_captcha_batch,
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
+            command=lambda: self.open_next_captcha_batch(),
+        )
+        btn_next_dl.pack(side="left", padx=(0, 6))
+        btn_scan_recent = ttk.Button(
             btn_row,
             text="Подхватить Downloads (за 10 мин)",
-            command=self.scan_recent_downloads_manual,
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
+            command=lambda: self.scan_recent_downloads_manual(),
+        )
+        btn_scan_recent.pack(side="left", padx=(0, 6))
+        btn_skip_q = ttk.Button(
             btn_row,
             text="Пропустить выбранный",
-            command=self.skip_selected_queue_items,
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
+            command=lambda: self.skip_selected_queue_items(),
+        )
+        btn_skip_q.pack(side="left", padx=(0, 6))
+        btn_clear_q = ttk.Button(
             btn_row,
             text="Очистить очередь",
-            command=self.clear_download_queue,
-        ).pack(side="right")
+            command=lambda: self.clear_download_queue(),
+        )
+        btn_clear_q.pack(side="right")
+
+        self._ui_widgets.update({
+            "src_combo": src_combo,
+            "spin_max_popups": sp,
+            "chk_skip_installed": chk_skip_inst,
+            "chk_move_downloads": chk_move_dl,
+            "chk_watch_downloads_2": chk_watch_dl_2,
+            "chk_auto_next_popup": chk_auto_next,
+            "chk_auto_close_popup": chk_auto_close,
+            "chk_stealth_mode": chk_stealth,
+            "btn_paste": btn_paste,
+            "btn_parse_links": self.btn_parse_links,
+            "btn_enqueue_only": btn_enqueue_only,
+            "btn_next_dl": btn_next_dl,
+            "btn_scan_recent": btn_scan_recent,
+            "btn_skip_q": btn_skip_q,
+            "btn_clear_q": btn_clear_q,
+        })
+        self._smm_attach_tooltip(btn_paste, "Вставить ссылки Steam Workshop из буфера обмена в поле выше.")
+        self._smm_attach_tooltip(self.btn_parse_links, "Прочитать ссылки/коллекции Steam, пропинговать зеркала и сразу запустить скачивание очереди.")
+        self._smm_attach_tooltip(btn_enqueue_only, "Разобрать ссылки Steam и положить моды в таблицу очереди без автоматического запуска браузера.")
+        self._smm_attach_tooltip(btn_next_dl, "Разрешить открытие и запустить следующую пачку модов из очереди (особенно полезно при выключенном авто-открытии).")
+        self._smm_attach_tooltip(btn_scan_recent, "Вручную проверить папку Downloads за последние 10 минут и доустановить моды, если авто-подхват пропустил архив.")
+        self._smm_attach_tooltip(btn_skip_q, "Отменить выделенные в таблице моды, закрыть их вкладки в воркере и пометить как «Пропущен».")
+        self._smm_attach_tooltip(btn_clear_q, "Полностью остановить текущую очередь скачивания, закрыть воркер и очистить список.")
 
         hint = ttk.Label(
             self.tab_download,
@@ -2760,10 +3027,117 @@ class StellarisModManagerApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _on_toggle_auto_watch(self) -> None:
+        self.save_config()
+        if self.var_auto_watch.get():
+            if not self.var_archives_dir.get().strip():
+                self.var_status.set("Авто-импорт включён — выберите «Папка с архивами» выше.")
+            elif not self.is_busy:
+                self.scan_archives_dir(force_notify=False)
+        else:
+            self._update_status_summary()
+
+    def _on_toggle_watch_downloads(self) -> None:
+        self.save_config()
+        self._update_status_summary()
+        if self.var_watch_downloads.get() and not self.is_busy:
+            self.downloads_watch_since = min(self.downloads_watch_since, time.time() - 60.0)
+            self.scan_downloads_dir(force_notify=False)
+
+    def _on_source_pref_changed(self) -> None:
+        self.save_config()
+        pref = (self.var_skymods_source.get() or "auto").strip().lower()
+        bridge = getattr(self, "_smm_hybrid_bridge", None)
+        changed = False
+        for it in self.dl_queue:
+            if it.get("state") == "queued":
+                wid = str(it["id"])
+                if pref == "beta":
+                    new_url = f"https://beta.skymods.io/stellaris?q={wid}"
+                    new_src = "beta.skymods.io"
+                elif pref == "smods":
+                    new_url = f"https://stellaris.smods.ru/?s={wid}&app=281990"
+                    new_src = "stellaris.smods.ru"
+                else:
+                    new_url = ""
+                    new_src = ""
+                if it.get("url") != new_url or it.get("source") != new_src:
+                    it["url"] = new_url
+                    it["source"] = new_src
+                    changed = True
+                if bridge is not None and new_url and hasattr(bridge, "update_queued_url"):
+                    bridge.update_queued_url(wid, new_url)
+        if changed:
+            self._redraw_dl_tree()
+        if hasattr(self, "var_dl_busy"):
+            self.var_dl_busy.set(f"Источник для новых/очереди: {pref}")
+
+    def _on_max_popups_changed(self) -> None:
+        try:
+            val = max(1, min(20, int(self.var_max_popups.get() or 3)))
+        except Exception:
+            val = 3
+            self.var_max_popups.set(val)
+        self.save_config()
+        bridge = getattr(self, "_smm_hybrid_bridge", None)
+        if bridge is not None and hasattr(bridge, "set_max_tabs"):
+            bridge.set_max_tabs(min(10, val))
+
+    def _on_toggle_auto_next(self) -> None:
+        val = bool(self.var_auto_next_popup.get())
+        self.save_config()
+        bridge = getattr(self, "_smm_hybrid_bridge", None)
+        if bridge is not None and hasattr(bridge, "set_auto_next"):
+            bridge.set_auto_next(val)
+        self.var_status.set(
+            "Авто-открытие следующих окошек: ВКЛ" if val else "Авто-открытие следующих окошек: ВЫКЛ (жмёшь «След. пачка» вручную)"
+        )
+
+    def _on_toggle_stealth_mode(self) -> None:
+        val = bool(self.var_stealth_mode.get())
+        self.save_config()
+        wd = getattr(self, "_smm_worker_desktop", None)
+        bridge = getattr(self, "_smm_hybrid_bridge", None)
+        if wd is not None:
+            wd.allow_isolation = val
+            has_active = any(
+                it.get("state") in ("resolving", "bg_work", "captcha", "downloading", "installing")
+                for it in self.dl_queue
+            )
+            if wd.is_running and not has_active:
+                if bridge is not None and hasattr(bridge, "set_worker_ready"):
+                    bridge.set_worker_ready(False)
+                threading.Thread(target=wd.stop, daemon=True).start()
+        lbl_empty = getattr(self, "lbl_captcha_empty", None)
+        if lbl_empty is not None and wd is not None:
+            try:
+                lbl_empty.configure(
+                    text=(
+                        "Режим изолированного 2-го рабочего стола активен!\n\n"
+                        "Твой основной Vivaldi и фокус на рабочем столе №1 полностью изолированы.\n"
+                        "Воркер запускается на Столе #2 при старте скачивания и автоматически\n"
+                        "удаляет и браузер, и сам Стол #2 при закрытии программы."
+                        if val
+                        else "Обычный режим (без 2-го рабочего стола): воркер запускается в свёрнутом окне на этом экране."
+                    )
+                )
+            except Exception:
+                pass
+        self.var_status.set(
+            "Второй рабочий стол (v2.2): ВКЛ" if val else "Второй рабочий стол (v2.2): ВЫКЛ (свёрнутое окно)"
+        )
+
     def open_next_captcha_batch(self) -> None:
         self.save_config()
         self._active_dl_run = True
         self._auto_switched_this_run = False
+        bridge = getattr(self, "_smm_hybrid_bridge", None)
+        if bridge is not None and hasattr(bridge, "grant_manual_batch"):
+            try:
+                max_t = max(1, min(10, int(self.var_max_popups.get() or 4)))
+            except Exception:
+                max_t = 4
+            bridge.grant_manual_batch(max_t)
         self._fill_captcha_slots()
 
     def _alloc_visual_slot(self, max_slots: int) -> int:
